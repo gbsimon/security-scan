@@ -1,0 +1,37 @@
+# Translation of Acme Fields in French (France).
+# Synthetic fixture. The test handle from test-actors.txt occurs here only
+# INSIDE longer words (Settings, Resetting, Getting, Bettina) or glued to a
+# `_`, `-` or digit, and the test email only as part of a longer address.
+# None of it may fire.
+msgid ""
+msgstr ""
+"Project-Id-Version: Acme Fields 6.3.0\n"
+"Report-Msgid-Bugs-To: xmallory@example.invalid\n"
+"Last-Translator: Bettina Doe <mallory@example.invalid.fr>\n"
+"Language-Team: French (France)\n"
+"Language: fr_FR\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n > 1;\n"
+
+#: includes/admin/views/settings.php:12
+msgid "Settings"
+msgstr "Réglages"
+
+#: includes/admin/views/settings.php:40
+msgid "Resetting the field group settings will remove every custom value."
+msgstr "Réinitialiser les réglages du groupe de champs supprimera toutes les valeurs personnalisées."
+
+#: includes/admin/views/getting-started.php:8
+msgid "Getting Started"
+msgstr "Premiers pas"
+
+#: includes/admin/tools/class-tool-import.php:91
+msgctxt "option name"
+msgid "acme_ettin_cache, ettin_ttl and ettin-sync are reserved option names."
+msgstr "acme_ettin_cache, ettin_ttl et ettin-sync sont des noms d’option réservés."
+
+#: includes/fields/class-field-number.php:30
+msgid "Use 9ettin or x-ettin-y as the example slug."
+msgstr "Utilisez 9ettin ou x-ettin-y comme identifiant d’exemple."

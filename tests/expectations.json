@@ -167,6 +167,51 @@
       "include_minified": true,
       "expect_clean": true,
       "clean_below": "INFO"
+    },
+    {
+      "name": "positive/actor handle + email as whole tokens, any case",
+      "_comment": [
+        "Invented identities from fixtures/test-actors.txt. One form per file,",
+        "because each actor rule reports its first hit per file: the bare",
+        "handle, @handle, a github.com/handle URL path, mixed case, and a",
+        "mixed-case email at the end of a sentence."
+      ],
+      "path": "fixtures/positive/actor-identifiers",
+      "actors": "fixtures/test-actors.txt",
+      "expect_max_severity": "CRITICAL",
+      "expect_findings": [
+        {"rule": "IOC-ACTOR-HANDLE", "severity": "HIGH", "path": "handle/standalone.txt"},
+        {"rule": "IOC-ACTOR-HANDLE", "severity": "HIGH", "path": "handle/at-mention.md"},
+        {"rule": "IOC-ACTOR-HANDLE", "severity": "HIGH", "path": "handle/url-path.js"},
+        {"rule": "IOC-ACTOR-HANDLE", "severity": "HIGH", "path": "handle/mixed-case.json"},
+        {"rule": "IOC-ACTOR-EMAIL", "severity": "CRITICAL", "path": "email/mixed-case.txt"}
+      ]
+    },
+    {
+      "name": "positive/a standalone actor handle alone is HIGH (fails)",
+      "path": "fixtures/positive/actor-identifiers/handle",
+      "actors": "fixtures/test-actors.txt",
+      "expect_max_severity": "HIGH",
+      "expect_rules": ["IOC-ACTOR-HANDLE"]
+    },
+    {
+      "name": "positive/actor-identifiers silent without --actors",
+      "path": "fixtures/positive/actor-identifiers",
+      "forbid_rules": ["IOC-ACTOR-EMAIL", "IOC-ACTOR-HANDLE"]
+    },
+    {
+      "name": "negative/l10n: actor handle inside words is silent",
+      "_comment": [
+        "A vendored plugin's .po / .l10n.php where the test handle occurs only",
+        "inside longer words (Settings, Getting, Bettina) or glued to _ - or a",
+        "digit, and the test email only inside longer addresses. Raw substring",
+        "matching made this shape a CRITICAL in history and a HIGH in the tree."
+      ],
+      "path": "fixtures/negative/l10n",
+      "actors": "fixtures/test-actors.txt",
+      "expect_clean": true,
+      "clean_below": "INFO",
+      "forbid_rules": ["IOC-ACTOR-HANDLE", "IOC-ACTOR-EMAIL"]
     }
   ],
   "gitlink_case": {
@@ -257,6 +302,63 @@
         "greps must be as strict as the content rules they mirror."
       ],
       "forbid_rules": ["HIST-IOC-JADESNOW-RUNTIME-GLOBAL"]
+    },
+    {
+      "name": "history/actor ids: whole tokens, any case, own severity",
+      "_comment": [
+        "The commit repo holds the same files as negative/l10n and",
+        "positive/actor-identifiers. The history grep must agree with the",
+        "content rules on every one of them: handle hits are",
+        "HIST-IOC-ACTOR-HANDLE at HIGH (not CRITICAL, not labelled EMAIL),",
+        "mixed case is found, words that merely contain the handle are not,",
+        "and every hit of the combined grep is attributed to a rule."
+      ],
+      "mode": "history",
+      "actors": "fixtures/test-actors.txt",
+      "expect_findings": [
+        {"rule": "HIST-IOC-ACTOR-HANDLE", "severity": "HIGH", "path": "actor-identifiers/handle/standalone.txt"},
+        {"rule": "HIST-IOC-ACTOR-HANDLE", "severity": "HIGH", "path": "actor-identifiers/handle/at-mention.md"},
+        {"rule": "HIST-IOC-ACTOR-HANDLE", "severity": "HIGH", "path": "actor-identifiers/handle/url-path.js"},
+        {"rule": "HIST-IOC-ACTOR-HANDLE", "severity": "HIGH", "path": "actor-identifiers/handle/mixed-case.json"},
+        {"rule": "HIST-IOC-ACTOR-EMAIL", "severity": "CRITICAL", "path": "actor-identifiers/email/mixed-case.txt"}
+      ],
+      "forbid_findings": [
+        {"path": "wp-content/plugins/acme-fields/lang/acme-fields-fr_FR.po"},
+        {"path": "wp-content/plugins/acme-fields/lang/acme-fields-fr_FR.l10n.php"},
+        {"rule": "HIST-IOC-ACTOR-HANDLE", "severity": "CRITICAL"},
+        {"rule": "HIST-IOC-UNATTRIBUTED"}
+      ]
+    },
+    {
+      "name": "history/actor rules are silent without --actors",
+      "mode": "history",
+      "forbid_rules": ["HIST-IOC-ACTOR-EMAIL", "HIST-IOC-ACTOR-HANDLE"]
+    },
+    {
+      "name": "commits/name containing a handle in a word: no actor",
+      "mode": "commits",
+      "base": "fx/l10n-substring^",
+      "head": "fx/l10n-substring",
+      "actors": "fixtures/test-actors.txt",
+      "forbid_rules": ["COMMIT-KNOWN-BAD-AUTHOR"]
+    },
+    {
+      "name": "commits/handle as a token in an author email is HIGH",
+      "mode": "commits",
+      "base": "fx/actor-noreply^",
+      "head": "fx/actor-noreply",
+      "actors": "fixtures/test-actors.txt",
+      "expect_rules": ["COMMIT-KNOWN-BAD-AUTHOR"],
+      "expect_max_severity": "HIGH"
+    },
+    {
+      "name": "commits/handle as the committer name is CRITICAL",
+      "mode": "commits",
+      "base": "fx/actor-committer^",
+      "head": "fx/actor-committer",
+      "actors": "fixtures/test-actors.txt",
+      "expect_rules": ["COMMIT-KNOWN-BAD-AUTHOR"],
+      "expect_max_severity": "CRITICAL"
     }
   ]
 }

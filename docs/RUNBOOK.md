@@ -195,6 +195,15 @@ everywhere would have hidden the real implant, which used `eval` too.
 
 **Never** suppress by disabling the workflow or widening `fail_on`.
 
+`IOC-ACTOR-HANDLE` (and its `HIST-` twin) is the one HIGH that is an exact
+match rather than a heuristic: an account name from your `--actors` file,
+matched in any case as a whole token -- never inside a longer word, never
+next to a letter, digit, `_` or `-`. It is HIGH, not CRITICAL, because a
+stranger can share an account name; an actor email is CRITICAL. A handle that
+is also an ordinary standalone word can still fire on that word, so read the
+line before working an incident -- but do not drop the entry or ignore the
+path to quiet it.
+
 ## What the heuristics deliberately skip
 
 Documentation and prose -- `.md`, `.mdx`, `.txt`, `.rst`, `.adoc`, `.html`,

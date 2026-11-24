@@ -46,9 +46,9 @@ defender can take down — the C2 is public blockchain data. That is
 | `IOC-XOR-KEY` | `2[gWfGj;<:-93Z^C`, `m6:tTh^D)cBz?NM]` |
 | `IOC-SPAWN-DETACHED-NODE` | `spawn('node', ['-e', …])` |
 | `IOC-SPAWN-DETACHED-TRIPLE` | `child_process` + `detached:true` + `windowsHide:true` in one file |
-| `IOC-ACTOR-EMAIL` | *not shipped* — supply your own with `--actors FILE` |
-| `IOC-ACTOR-HANDLE` (HIGH) | *not shipped* — same file |
-| `COMMIT-KNOWN-BAD-AUTHOR` | commits authored **or committed** by an identity in your `--actors` file |
+| `IOC-ACTOR-EMAIL` | *not shipped* — supply your own with `--actors FILE`. Whole address, any case |
+| `IOC-ACTOR-HANDLE` (HIGH) | *not shipped* — same file. Whole token, any case |
+| `COMMIT-KNOWN-BAD-AUTHOR` | commits authored **or committed** by an identity in your `--actors` file: a name or email that *is* the identifier is CRITICAL; a handle appearing as a whole token inside a longer name or email (`123+handle@users.noreply.github.com`) is HIGH |
 | `COMMIT-KNOWN-BAD-SHA` | `de959c6`, `a69498d`, `ea93a52` — backdated or evil-merge commits carrying the loader |
 
 The history sweep greps every reachable git object with POSIX-ERE
@@ -56,7 +56,11 @@ transliterations of the rules above. They are kept deliberately identical in
 strength: a looser history pattern raises CRITICALs the tree scan would never
 raise (a bare `_p_t` did that, flagging a committed `node_modules` copy of
 prettier), and a stricter one lets a payload past the sweep that actually
-looks at commits nobody checked out.
+looks at commits nobody checked out. The `--actors` identifiers follow the
+same rule: their history patterns used to be raw, case-sensitive substrings,
+which raised dozens of CRITICALs on a vendored plugin's translation files
+because a short handle occurred inside an ordinary word, while missing the
+same handle written in another case.
 
 Only four of these actually appear as literal bytes in the samples we hold
 (`IOC-KNOWN-SHA256`, `CHARCODE127`, `GLOBAL-SEED`, `STRINGTABLE`) — the wallets,
@@ -82,7 +86,19 @@ python3 scanner/scan.py history /path/to/repo --actors ~/.config/security-scan/a
 
 One entry per line, `#` starts a comment, an entry containing `@` is an email
 and anything else is an account name. It feeds `IOC-ACTOR-EMAIL`,
-`IOC-ACTOR-HANDLE`, `COMMIT-KNOWN-BAD-AUTHOR` and the history sweep alike.
+`IOC-ACTOR-HANDLE`, `COMMIT-KNOWN-BAD-AUTHOR` and the history sweep alike,
+with the same matching everywhere, always case-insensitive:
+
+- an **account name** matches only as a whole token — never inside a longer
+  word, and never directly next to a letter, digit, `_` or `-` (GitHub
+  handles are letters, digits and hyphens). `@name`, `github.com/name`,
+  `"name"`, `name.` and `NAME` match; `xnamex`, `name_x`, `name-x` do not.
+- an **email** matches only as a complete address — not when it is the tail
+  of a longer local part (`xname@host`) or the head of a longer domain
+  (`name@host.uk`). A sentence-final `name@host.` still matches.
+
+The history sweep reports them as `HIST-IOC-ACTOR-HANDLE` (HIGH) and
+`HIST-IOC-ACTOR-EMAIL` (CRITICAL), the same severities as the tree scan.
 
 ## HIGH — obfuscation heuristics (build-config and lifecycle files)
 

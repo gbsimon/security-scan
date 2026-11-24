@@ -14,3 +14,7 @@
 
 mallory@example.invalid
 evilcontributor
+# Short on purpose: it is a substring of ordinary words ("Settings",
+# "Getting", "Bettina"). negative/l10n holds those words and must stay
+# silent; positive/actor-identifiers holds the handle as a real token.
+ettin
