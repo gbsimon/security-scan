@@ -28,11 +28,13 @@ from __future__ import annotations
 import argparse
 import collections
 import fnmatch
+import functools
 import hashlib
 import json
 import math
 import os
 import re
+import string
 import subprocess
 import sys
 import time
@@ -366,12 +368,31 @@ KNOWN_BAD_COMMITS = {
 # and pass `--actors FILE`. Format is one per line, `#` starts a comment, an
 # entry containing `@` is treated as an email and anything else as an account
 # name. Nothing here reaches a public repository.
+#
+# How an identifier matches -- the same in the content rules, the history
+# object-grep and the commit-metadata check, and always case-insensitively
+# (ASCII case folding, as Python's bytes regexes and the ERE below both do):
+#   * an account name matches only as a WHOLE TOKEN: not immediately preceded
+#     or followed by a letter, digit, `_` or `-` (GitHub handles are letters,
+#     digits and hyphens). `@name`, `github.com/name`, `"name"`, `name.` and
+#     `NAME` match; `xnamex`, `name_x`, `name-x` do not. Raw substring matching
+#     let a short handle fire inside an ordinary word of a vendored plugin's
+#     translation files -- 40 history CRITICALs, every one a coincidence.
+#   * an email matches only as a WHOLE ADDRESS: not preceded by a character
+#     that would extend its local part (letter, digit, `.`, `_`, `%`, `+`,
+#     `-`), and not followed by one that would extend its domain (letter,
+#     digit, `_`, `-`, or a `.` followed by one of those). `<a@b.io>` and a
+#     sentence-final `a@b.io.` match; `xa@b.io` and `a@b.io.uk` are different
+#     addresses and do not.
 KNOWN_BAD_AUTHORS = set()
 KNOWN_BAD_NAMES = set()
 
 
 def load_actors(path):
-    """Parse an --actors file into {"emails": [...], "handles": [...]}."""
+    """Parse an --actors file into {"emails": [...], "handles": [...]}.
+
+    Entries are lowercased; matching is case-insensitive and whole-token
+    everywhere (see the comment above and actor_regex / actor_ere)."""
     out = {"emails": [], "handles": []}
     if not path:
         return out
@@ -382,6 +403,92 @@ def load_actors(path):
                 continue
             out["emails" if "@" in line else "handles"].append(line.lower())
     return out
+
+
+# Characters that would continue an identifier, per side. Spelled out rather
+# than written as `A-Z` ranges because the same sets become POSIX bracket
+# expressions for `git grep -E`, where a range is collation-dependent.
+_ALNUM = string.ascii_uppercase + string.ascii_lowercase + string.digits
+_HANDLE_CHARS = _ALNUM + "_-"
+_EMAIL_LOCAL_CHARS = _ALNUM + "._%+-"
+_EMAIL_DOMAIN_CHARS = _ALNUM + "_-"
+
+# rule id -> (key in load_actors(), severity, description,
+#             chars that may not precede, chars that may not follow,
+#             whether "." + a following char also extends the token)
+# The history sweep reports HIST-<rule> at the same severity, and the
+# commit-metadata check uses the same boundaries. A handle is HIGH: it is an
+# account name, which a stranger can share; an email is CRITICAL.
+ACTOR_RULES = collections.OrderedDict([
+    ("IOC-ACTOR-EMAIL",
+     ("emails", "CRITICAL",
+      "email address of a known-malicious contributor account",
+      _EMAIL_LOCAL_CHARS, _EMAIL_DOMAIN_CHARS, True)),
+    ("IOC-ACTOR-HANDLE",
+     ("handles", "HIGH",
+      "account name of a known-malicious contributor",
+      _HANDLE_CHARS, _HANDLE_CHARS, False)),
+])
+
+
+def _longest_first(idents):
+    return sorted(set(idents), key=lambda s: (-len(s), s))
+
+
+@functools.lru_cache(maxsize=16)
+def _actor_regex(rule, idents):
+    _key, _sev, _desc, before, after, dot = ACTOR_RULES[rule]
+
+    def cls(chars):
+        return "[" + "".join(re.escape(c) for c in chars) + "]"
+
+    pat = "(?<!%s)(?:%s)(?!%s)" % (
+        cls(before), "|".join(re.escape(i) for i in _longest_first(idents)),
+        cls(after))
+    if dot:
+        pat += r"(?!\.%s)" % cls(after)
+    return re.compile(pat.encode("utf-8"), re.IGNORECASE)
+
+
+def actor_regex(rule, idents):
+    """Compiled bytes regex for one ACTOR_RULES rule, or None if no idents."""
+    idents = tuple(i for i in idents if i)
+    return _actor_regex(rule, idents) if idents else None
+
+
+def _ere_literal_ci(s):
+    """`s` as a case-insensitive POSIX ERE literal, without `git grep -i`.
+
+    The history sweep ORs every pattern into one `git grep -E`, and `-i`
+    would make the shipped JADESNOW patterns case-insensitive too, which their
+    content rules are not. So each ASCII letter becomes `[aA]` instead -- the
+    same ASCII-only folding re.IGNORECASE applies to bytes."""
+    out = []
+    for ch in s:
+        if ch in string.ascii_letters:
+            out.append("[%s%s]" % (ch.lower(), ch.upper()))
+        elif ch in ".[\\()*+?{|^$":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def actor_ere(rule, idents):
+    """POSIX ERE transliteration of actor_regex(rule, idents), for git grep.
+
+    ERE has no lookaround, so a boundary is consumed instead: `(^|[^X])` before
+    and `([^X]|$)` after. git grep matches per line, so that is equivalent."""
+    idents = tuple(i for i in idents if i)
+    if not idents:
+        return None
+    _key, _sev, _desc, before, after, dot = ACTOR_RULES[rule]
+    tail = "[^%s]|$" % after
+    if dot:
+        tail = "[^.%s]|$|\\.([^%s]|$)" % (after, after)
+    return "(^|[^%s])(%s)(%s)" % (
+        before, "|".join(_ere_literal_ci(i) for i in _longest_first(idents)),
+        tail)
 
 
 def _alt(items):
@@ -765,20 +872,14 @@ def scan_bytes(relpath, data, opts, allow_lines=None):
             "(JADESNOW persistence shape)")
 
     # Actor identifiers are supplied at run time, never shipped. See
-    # load_actors(); with no --actors file these loops do nothing.
-    actors = getattr(opts, "actors", None) or {"emails": [], "handles": []}
-    for email in actors["emails"]:
-        m = re.search(re.escape(email.encode()), data, re.IGNORECASE)
+    # load_actors(); with no --actors file this does nothing. Whole tokens,
+    # any case, first occurrence per file and rule.
+    actors = getattr(opts, "actors", None) or {}
+    for rule, (key, sev, desc, _b, _a, _d) in ACTOR_RULES.items():
+        rx = actor_regex(rule, actors.get(key) or ())
+        m = rx.search(data) if rx else None
         if m:
-            add("CRITICAL", "IOC-ACTOR-EMAIL", m.start(),
-                "email address of a known-malicious contributor account")
-            break
-    for handle in actors["handles"]:
-        m = re.search(re.escape(handle.encode()), data, re.IGNORECASE)
-        if m:
-            add("HIGH", "IOC-ACTOR-HANDLE", m.start(),
-                "account name of a known-malicious contributor")
-            break
+            add(sev, rule, m.start(), desc)
 
     cfg = is_build_config(relpath)
     scriptish = is_script_like(relpath)
@@ -1352,7 +1453,9 @@ def chunked(seq, n):
 #     catch slips through the history sweep, which is the one that looks at
 #     commits nobody has checked out.
 # So each is the ERE transliteration of its Python counterpart, allowing the
-# same optional whitespace and both quote styles.
+# same optional whitespace and both quote styles. The --actors patterns are
+# appended at run time by history_patterns(), built by actor_ere() from the
+# same ACTOR_RULES table that actor_regex() compiles for the content pass.
 HISTORY_GREP_PATTERNS = [
     ("IOC-JADESNOW-CHARCODE127",
      r"String[[:space:]]*\.[[:space:]]*fromCharCode[[:space:]]*\([[:space:]]*127[[:space:]]*\)"),
@@ -1373,14 +1476,28 @@ HISTORY_GREP_PATTERNS = [
 
 
 def history_patterns(opts):
-    """Shipped patterns plus any --actors identifiers, for this run only."""
+    """Shipped patterns plus any --actors identifiers, for this run only.
+
+    Emails and handles are separate rules, each the ERE transliteration of
+    its content rule (actor_ere mirrors actor_regex): whole tokens, any case.
+    They used to be one raw-substring alternation, all labelled
+    IOC-ACTOR-EMAIL, and case-sensitive against lowercased identifiers -- so
+    a handle inside an ordinary word was a CRITICAL while `Handle` in a commit
+    nobody checked out was missed."""
     pats = list(HISTORY_GREP_PATTERNS)
-    actors = getattr(opts, "actors", None) or {"emails": [], "handles": []}
-    known = actors["emails"] + actors["handles"]
-    if known:
-        pats.append(("IOC-ACTOR-EMAIL",
-                     "(%s)" % "|".join(re.escape(k) for k in known)))
+    actors = getattr(opts, "actors", None) or {}
+    for rule, spec in ACTOR_RULES.items():
+        ere = actor_ere(rule, actors.get(spec[0]) or ())
+        if ere:
+            pats.append((rule, ere))
     return pats
+
+
+def history_severity(rule):
+    """HIST-<rule> carries its content rule's severity: every shipped history
+    pattern mirrors a CRITICAL rule, an actor handle is HIGH."""
+    spec = ACTOR_RULES.get(rule)
+    return spec[1] if spec else "CRITICAL"
 
 
 def commit_meta(repo, sha, cache):
@@ -1481,21 +1598,28 @@ def cmd_history(args, opts):
                              timeout=opts.grep_timeout)
             if rc == 0 and out.strip():
                 rules.add(rule)
+        # Label with the most severe rule that matched (alphabetical among
+        # equals, which is what a plain sort gave when every rule was
+        # CRITICAL), so a handle on the same path never downgrades a payload.
+        label = (min(rules, key=lambda r: (-SEV_RANK[history_severity(r)], r))
+                 if rules else "IOC-UNATTRIBUTED")
+        sev = history_severity(label)
+        what = ("known-malicious actor identifier" if label in ACTOR_RULES
+                else "malware signature")
         # Report oldest and newest carriers so the operator sees the span.
         metas = [commit_meta(repo, s, cache) for s in shalist]
         metas.sort(key=lambda m: m.get("commit_date", ""))
         oldest, newest = metas[0], metas[-1]
         for m in metas[:opts.max_report_commits]:
             findings.append(Finding(
-                "CRITICAL", "HIST-" + (sorted(rules)[0] if rules
-                                       else "IOC-UNATTRIBUTED"),
+                sev, "HIST-" + label,
                 path, 0,
                 redact("%s %s <%s> %s" % (m.get("sha", "")[:12],
                                           m.get("author_name", "?"),
                                           m.get("author_email", "?"),
                                           m.get("subject", ""))),
-                "malware signature present in git history (%s)"
-                % (", ".join(sorted(rules)) or "combined pattern"),
+                "%s present in git history (%s)"
+                % (what, ", ".join(sorted(rules)) or "combined pattern"),
                 extra={
                     "commit": m.get("sha"),
                     "author_name": m.get("author_name"),
@@ -1637,6 +1761,12 @@ def cmd_commits(args, opts):
         else DEFAULT_WATCH_PATHS
     skew = float(args.max_date_skew_days)
     unsigned_trusted = []
+    actors = getattr(opts, "actors", None) or {}
+    bad_emails = set(e.lower() for e in KNOWN_BAD_AUTHORS) | set(
+        actors.get("emails", []))
+    bad_names = set(n.lower() for n in KNOWN_BAD_NAMES) | set(
+        actors.get("handles", []))
+    bad_handle_rx = actor_regex("IOC-ACTOR-HANDLE", sorted(bad_names))
 
     for c in commits:
         ad = parse_iso(c["author_date"])
@@ -1659,18 +1789,40 @@ def cmd_commits(args, opts):
         watched = [p for p in touched if path_matches_watch(p, watch)]
         esc = "HIGH" if watched else "MEDIUM"
 
-        bad_emails = KNOWN_BAD_AUTHORS | set(
-            (getattr(opts, "actors", None) or {}).get("emails", []))
-        bad_names = KNOWN_BAD_NAMES | set(
-            (getattr(opts, "actors", None) or {}).get("handles", []))
-        if c["author_email"].lower() in bad_emails or \
-                c["committer_email"].lower() in bad_emails or \
-                c["author_name"].lower() in bad_names:
+        # Exact identity (an email field IS an actor email, a name field IS
+        # an actor handle; case-insensitive) is CRITICAL, as it always was --
+        # now for the committer's name too, not only the author's. A handle
+        # that only appears as a whole token inside a longer name or email
+        # (`J. Handle`, `123+handle@users.noreply.github.com`) is HIGH, the
+        # severity IOC-ACTOR-HANDLE gives the same token in a file. Never a
+        # substring: a name that merely contains the handle inside a word
+        # matches nothing.
+        idents = {"author_name": c["author_name"],
+                  "author_email": c["author_email"],
+                  "committer_name": c["committer_name"],
+                  "committer_email": c["committer_email"]}
+        exact = sorted(
+            [k for k in ("author_email", "committer_email")
+             if idents[k].strip().lower() in bad_emails] +
+            [k for k in ("author_name", "committer_name")
+             if idents[k].strip().lower() in bad_names])
+        token = [] if exact or not bad_handle_rx else sorted(
+            k for k, v in idents.items()
+            if bad_handle_rx.search(v.encode("utf-8", "replace")))
+        if exact or token:
+            whoc = "%s <%s>" % (c["committer_name"], c["committer_email"])
             findings.append(Finding(
-                "CRITICAL", "COMMIT-KNOWN-BAD-AUTHOR", c["sha"], 0,
-                redact("%s %s %s" % (short, who, c["subject"])),
-                "commit authored/committed by a known malicious identity",
-                extra=base_extra))
+                "CRITICAL" if exact else "HIGH",
+                "COMMIT-KNOWN-BAD-AUTHOR", c["sha"], 0,
+                redact("%s %s%s %s" % (short, who,
+                                       "" if whoc == who
+                                       else " committer " + whoc,
+                                       c["subject"])),
+                "commit authored/committed by a known malicious identity"
+                if exact else
+                "commit author/committer contains the account name of a "
+                "known-malicious contributor as a whole token",
+                extra=dict(base_extra, matched_fields=exact or token)))
 
         if c["sha"][:7] in KNOWN_BAD_COMMITS:
             findings.append(Finding(
@@ -1934,19 +2086,19 @@ def emit(result, opts, args):
 # selftest
 # --------------------------------------------------------------------------
 
-def _build_commit_fixture(tmp):
+def _build_commit_fixture(tmp, fixtures_root):
     """Create a throwaway git repo with forged/backdated commits.
 
     Nothing here executes project code: the repo is empty apart from small
-    text files this function writes, git runs with hooks disabled, and the
-    directory is removed afterwards.
+    text files this function writes (some copied from `fixtures_root`), git
+    runs with hooks disabled, and the directory is removed afterwards.
     """
     subprocess.run(["git", "-c", "init.defaultBranch=main",
                     "-c", "commit.gpgsign=false", "init", "-q", tmp],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    check=True)
 
-    def commit(msg, name, email, adate, cdate, files):
+    def commit(msg, name, email, adate, cdate, files, committer=None):
         for rel, body in files.items():
             fp = os.path.join(tmp, rel)
             os.makedirs(os.path.dirname(fp), exist_ok=True) \
@@ -1960,8 +2112,8 @@ def _build_commit_fixture(tmp):
         env["GIT_COMMITTER_DATE"] = cdate
         env["GIT_AUTHOR_NAME"] = name
         env["GIT_AUTHOR_EMAIL"] = email
-        env["GIT_COMMITTER_NAME"] = name
-        env["GIT_COMMITTER_EMAIL"] = email
+        env["GIT_COMMITTER_NAME"], env["GIT_COMMITTER_EMAIL"] = \
+            committer or (name, email)
         subprocess.run(["git", "-C", tmp,
                         "-c", "core.hooksPath=/dev/null",
                         "-c", "commit.gpgsign=false",
@@ -2015,7 +2167,72 @@ def _build_commit_fixture(tmp):
            {"node_modules/pretty/cli.js":
             "var chunk_p_type=1,a_p_t2=2;module.exports={chunk_p_type,a_p_t2};\n"})
     tag("fx/vendored-substring")
+
+    # Actor identifiers (invented, tests/fixtures/test-actors.txt). The very
+    # files the tree cases scan are committed here byte for byte, so the
+    # content rules and the history grep are judged on identical input.
+    def fixture_files(rel, prefix=""):
+        base = os.path.join(fixtures_root, rel)
+        out = {}
+        for dirpath, _dirs, names in os.walk(base):
+            for n in names:
+                fp = os.path.join(dirpath, n)
+                with open(fp, "r", encoding="utf-8", newline="") as fh:
+                    out[prefix + os.path.relpath(fp, base).replace(
+                        os.sep, "/")] = fh.read()
+        return out
+
+    # Translation files whose words merely CONTAIN the test handle, and an
+    # author whose name and email contain it inside a word. A raw-substring
+    # match used to make every such file a history CRITICAL.
+    commit("chore: update translations", "Bettina Doe",
+           "bettina@example.com",
+           "2026-09-01T10:00:00+00:00", "2026-09-01T10:00:00+00:00",
+           fixture_files("fixtures/negative/l10n"))
+    tag("fx/l10n-substring")
+    # The handle and the email as real tokens: standalone, after `@`, in a
+    # URL path, in mixed case.
+    commit("docs: credit upstream", "Jane Doe", "jane@example.com",
+           "2026-09-02T10:00:00+00:00", "2026-09-02T10:00:00+00:00",
+           fixture_files("fixtures/positive/actor-identifiers",
+                         "actor-identifiers/"))
+    tag("fx/actor-tokens")
+    # The handle as a token inside an email (GitHub's noreply form): HIGH.
+    commit("fix: typo", "Pat Example", "4242+EtTin@users.noreply.github.com",
+           "2026-09-03T10:00:00+00:00", "2026-09-03T10:00:00+00:00",
+           {"src/typo.js": "export const typo = 4\n"})
+    tag("fx/actor-noreply")
+    # The handle as the committer's whole name, in another case: CRITICAL.
+    commit("chore: release", "Jane Doe", "jane@example.com",
+           "2026-09-04T10:00:00+00:00", "2026-09-04T10:00:00+00:00",
+           {"src/release.js": "export const release = 5\n"},
+           committer=("Ettin", "release-bot@example.com"))
+    tag("fx/actor-committer")
     return tmp
+
+
+def _finding_matches(spec, f):
+    return all(getattr(f, k) == spec[k]
+               for k in ("rule", "path", "severity") if k in spec)
+
+
+def _finding_assertions(case, findings):
+    """`expect_findings` / `forbid_findings`: lists of {rule, path, severity},
+    any subset of the keys. Each expected spec must match some finding; no
+    forbidden one may match any. This pins a rule to a path, which
+    expect_rules / forbid_rules cannot do when positives and negatives share
+    one scan (the history sweep's single fixture repo)."""
+    detail = []
+    for spec in case.get("expect_findings", []):
+        if not any(_finding_matches(spec, f) for f in findings):
+            detail.append("missing finding %s" % json.dumps(spec,
+                                                            sort_keys=True))
+    for spec in case.get("forbid_findings", []):
+        bad = [f for f in findings if _finding_matches(spec, f)]
+        if bad:
+            detail.append("unexpected %s %s @%s" % (bad[0].severity,
+                                                    bad[0].rule, bad[0].path))
+    return detail
 
 
 def cmd_selftest(args, opts):
@@ -2085,6 +2302,10 @@ def cmd_selftest(args, opts):
             if got_rules.get(rule):
                 ok = False
                 detail.append("unexpected rule %s" % rule)
+        more = _finding_assertions(case, findings)
+        if more:
+            ok = False
+            detail.extend(more)
         if "expect_max_severity" in case:
             want = SEV_RANK[case["expect_max_severity"]]
             worst = max([SEV_RANK[f.severity] for f in findings] or [-1])
@@ -2243,7 +2464,7 @@ def cmd_selftest(args, opts):
         import tempfile
         tmp = tempfile.mkdtemp(prefix="malware-scan-selftest-")
         try:
-            _build_commit_fixture(tmp)
+            _build_commit_fixture(tmp, root)
             for case in git_cases:
                 a = _A()
                 a.repo = tmp
@@ -2296,6 +2517,10 @@ def cmd_selftest(args, opts):
                     if got.get(rule):
                         ok = False
                         detail.append("unexpected rule %s" % rule)
+                more = _finding_assertions(case, fnd)
+                if more:
+                    ok = False
+                    detail.extend(more)
                 if "expect_max_severity" in case:
                     want = SEV_RANK[case["expect_max_severity"]]
                     worst = max([SEV_RANK[f.severity] for f in fnd] or [-1])
