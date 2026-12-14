@@ -188,10 +188,20 @@ mystery:
     # packed source, no network calls, pinned by integrity hash
     scripts/api.js
 
-The scanner then emits a MEDIUM `SCAN-IGNORE-ACTIVE` listing every active
-pattern, so a suppression can never be silent, and `--no-ignore-file` shows
-everything again. Prefer a path over a rule: muting `OBF-DANGEROUS-API`
+The scanner then emits a MEDIUM `SCAN-IGNORE-ACTIVE` listing every pattern
+and every finding it suppressed (file, line, rule, severity), one per line, so
+a suppression can never be silent, and `--no-repo-suppression` shows
+everything again. Name the exact reviewed file. A pattern that is all
+wildcards (`*`, `**`, `/`), that covers most of the tree, or that matches a
+build config, `package.json`, an npm/yarn rc, `.husky/` or a workflow is
+**refused** -- it suppresses nothing -- and raises a HIGH
+`SCAN-IGNORE-BROAD`. Prefer a path over a rule: muting `OBF-DANGEROUS-API`
 everywhere would have hidden the real implant, which used `eval` too.
+
+CRITICAL and exact-indicator (`IOC-*`) findings cannot be suppressed from
+inside a repository at all. If one is a genuine false positive, the fix
+belongs in the scanner (narrow the rule, add a negative fixture), not in the
+repository that tripped it.
 
 **Never** suppress by disabling the workflow or widening `fail_on`.
 
@@ -270,19 +280,55 @@ or add the missing `[submodule]` block with its `url`.
 `--fail-on` (default `HIGH`) sets what fails the run. MEDIUM findings are
 hygiene: they are reported, they do not block.
 
-A `.malwarescanignore` file (gitignore-style globs) suppresses findings, but
-the scanner then emits a MEDIUM `SCAN-IGNORE-ACTIVE` listing every pattern, so
-suppression is never silent — and `--no-ignore-file` disables it entirely.
-`malware-scan: allow` in a line's own text suppresses that line. Only this
-repo ships an ignore file, because a malware scanner necessarily contains the
-indicators it hunts for.
+`tree` reads two suppressions from the repository under scan: a
+`.malwarescanignore` at the scan root (gitignore-style globs, one per line)
+and `malware-scan: allow` in a line's own text. Both are written by whoever
+can write to the repository -- including whoever planted the payload -- so
+both are limited:
+
+* **Never** for a hard finding: every CRITICAL and every `IOC-*` rule
+  (`IOC-KNOWN-SHA256` and the HIGH `IOC-ACTOR-HANDLE` included). The finding
+  is reported at its own severity, with the refused attempt attached.
+* **Never** in a build-time file: build configs, `package.json`, `.npmrc`,
+  `.yarnrc*`, `.pnpmfile.cjs`, `.husky/`, `.github/workflows/`.
+* **Never** through a broad pattern: one made only of wildcards and
+  separators, one matching more than half the files in the tree, or one
+  matching a build-time file. It is refused and raises a HIGH
+  `SCAN-IGNORE-BROAD` -- even when the ignore file is not being honoured.
+* Otherwise -- a heuristic finding in an ordinary file -- the finding is
+  suppressed and listed individually: `SCAN-IGNORE-ACTIVE` names each
+  pattern with its line in the ignore file and each suppressed finding with
+  its file, line, rule and severity; `SCAN-INLINE-ALLOW-ACTIVE` does the same
+  for markers. The text report prints every entry on its own line, the JSON
+  report carries them under `suppressed` / `refused` / `details`, and nothing
+  is cut at the excerpt length.
+
+Three switches:
+
+| Flag | Ignore file | Inline markers | Scanner's own blobs | Used by |
+|---|---|---|---|---|
+| *(none)* | narrow patterns | yes | trusted | the daily local sweep, your own repos |
+| `--no-inline-allow` | narrow patterns | **no** | trusted | the reusable CI workflow |
+| `--no-repo-suppression` | **no** | **no** | trusted | `safe-clone`, `scan-repo`, this repo's `selftest.yml` |
+| `--no-ignore-file` | **no** | **no** | **reported** | seeing absolutely everything |
+
+This repo no longer ships an ignore file. It passes `tree .` with
+`--no-repo-suppression` on the identity rule below alone: every file that
+contains an indicator is byte-identical to the file the running scanner
+ships at that path. When the scanned tree *is* the running installation,
+that is every committed file -- unavoidable, since whoever controls that
+tree controls the scanner too -- but an uncommitted change is a different
+blob and is reported. For the same reason the reusable workflow no longer
+runs a `scan.py` found inside the repository under test unless the caller
+names one explicitly (`scanner_path`, empty by default).
 
 `history` and `commits` never read an ignore file: they see objects, and the
 repository under scan controls both its objects and any config in them. They
 have one suppression of their own, so this repo (or a vendored copy of it) can
 be safe-cloned: a blob that is **byte-identical** to a file the *running*
 scanner ships, at that file's path (or under `<dir>/` + that path), is
-summarised in a MEDIUM `SCAN-SELF-BLOBS-SUPPRESSED` instead of reported.
+listed in a MEDIUM `SCAN-SELF-BLOBS-SUPPRESSED` instead of reported. `tree`
+applies the same rule to a file's bytes on disk, listing each finding.
 "Ships" means a version, in the scanner's own `HEAD` ancestry, of a path its
 `HEAD` tree still has (or, with no `.git`, the files on disk) -- never a path
 since deleted, which is where this repo's private history keeps the two real

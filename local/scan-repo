@@ -7,6 +7,10 @@
 #   scan-repo --tree-only     skip the (slower) history sweep
 #   scan-repo --json          machine-readable output
 #
+# The tree scan trusts no suppression the repository ships
+# (--no-repo-suppression): its .malwarescanignore and inline
+# `malware-scan: allow` markers are reported, not honoured.
+#
 # Reads bytes only. Runs no project code, no package manager, and only
 # read-only git plumbing -- never `git status`, `checkout`, `stash` or `fetch`,
 # so a repo-local `core.fsmonitor` can never be triggered by this script.
@@ -61,7 +65,7 @@ fi
 rc=0
 
 echo "==> working tree: $TARGET"
-python3 "$SCAN_PY" tree "$TARGET" ${PASSTHRU+"${PASSTHRU[@]}"}
+python3 "$SCAN_PY" tree "$TARGET" --no-repo-suppression ${PASSTHRU+"${PASSTHRU[@]}"}
 tree_rc=$?
 [ "$tree_rc" -gt "$rc" ] && rc=$tree_rc
 
