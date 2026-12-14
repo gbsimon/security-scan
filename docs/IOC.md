@@ -136,7 +136,27 @@ postinstall/prepare running a downloader or interpreter), `PKG-NONREGISTRY-DEP`
 repository, and `git submodule foreach` fails so CI cannot check the repo
 out), `GHA-UNPINNED-ACTION`, `GHA-PULL-REQUEST-TARGET`, `COMMIT-AUTHOR-UNKNOWN`,
 `COMMIT-OUT-OF-ORDER`, `COMMIT-FUTURE-DATED`, `COMMIT-TRUSTED-AUTHOR-UNSIGNED`,
-`SCAN-IGNORE-ACTIVE`, `SCAN-COMMITS-TRUNCATED`, `SCAN-TIME-BUDGET`.
+`SCAN-IGNORE-ACTIVE`, `SCAN-INLINE-ALLOW-ACTIVE`, `SCAN-SELF-BLOBS-SUPPRESSED`,
+`SCAN-COMMITS-TRUNCATED`, `SCAN-TIME-BUDGET`.
+
+## Suppression is never a way around an indicator
+
+Every rule above whose id starts with `IOC-`, and every CRITICAL, is **hard**:
+nothing inside the repository under scan can suppress it -- not an inline
+`malware-scan: allow` on the line, not a `.malwarescanignore` pattern. Neither
+can anything in a build-time file (build configs, `package.json`, `.npmrc`,
+`.yarnrc*`, `.pnpmfile.cjs`, `.husky/`, `.github/workflows/`), where a
+heuristic HIGH is the only alarm a new variant without a known indicator
+would raise. A refused attempt is recorded on the finding
+(`suppression_refused`) and in the notice. Related rules:
+
+| Rule | Severity | Fires on |
+|---|---|---|
+| `SCAN-IGNORE-BROAD` | **HIGH** | an ignore pattern that is nothing but wildcards and separators (`*`, `**`, `/`, `*.*`), matches more than half of the files in the tree, or matches a build-time file. The pattern is refused (suppresses nothing), and the finding fires even when the ignore file is not honoured: shipping one is a sign of tampering |
+| `SCAN-IGNORE-ACTIVE` | MEDIUM | the ignore file is honoured; lists every pattern (line, verdict, files matched) and every suppressed finding (file, line, rule, severity), one per line, never truncated |
+| `SCAN-INLINE-ALLOW-ACTIVE` | MEDIUM | inline markers suppressed (or tried to suppress) findings; lists each |
+| `SCAN-SELF-BLOBS-SUPPRESSED` | MEDIUM | a file or blob byte-identical to a file the running scanner ships at that path was not reported; lists each. Never for a known-bad digest |
+| `SCAN-IGNORE-NOT-HONORED` | INFO | the repository ships an ignore file, but this run trusts no repo-supplied suppression |
 
 ## How it played out
 

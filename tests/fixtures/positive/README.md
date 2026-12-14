@@ -26,6 +26,11 @@ that no file here hashes to them any more.
 | `lifecycle/package.json` | a hostile `postinstall` | `PKG-LIFECYCLE-DANGEROUS`, `PKG-NONREGISTRY-DEP`, `IOC-SPAWN-DETACHED-NODE` |
 | `npmrc/.npmrc` | re-enabling install scripts, foreign registry | `NPMRC-UNSAFE`, `NPMRC-FOREIGN-REGISTRY` |
 | `hook/.husky/pre-commit` | a git hook piping a download into a shell | `EXEC-REMOTE-PIPE-SHELL` |
+| `suppression/inline-ioc/` | an inline `malware-scan: allow` on a `String.fromCharCode(127)` line, and on a long line in a build config | the CRITICAL and the HIGH are still reported (`expect_refused`); `SCAN-INLINE-ALLOW-ACTIVE` lists both refusals |
+| `suppression/inline-heuristic/` | the same marker on a `curl … \| sh` line in an ordinary script | `EXEC-REMOTE-PIPE-SHELL` suppressed and listed; reported again under `--no-repo-suppression`, `--no-ignore-file`, `--no-inline-allow` |
+| `suppression/ignore-star/` | a committed `.malwarescanignore` whose last entry, past 160 characters of harmless ones, is `*` | the IOC it was meant to hide, plus `SCAN-IGNORE-BROAD` (HIGH) at the `*` line |
+| `suppression/ignore-buildconfig/` | ignore patterns naming a build config, and covering most of the tree | `SCAN-IGNORE-BROAD` for each; the config's `OBF-LONG-LINE` still reported |
+| `suppression/ignore-narrow/` | the shape of the real callers' ignore files: one reviewed file per entry (`scripts/api.js` is a copy of `packed/scripts/api.js`) | `OBF-DANGEROUS-API` suppressed and listed under `SCAN-IGNORE-ACTIVE`; reported under `--no-repo-suppression` |
 
 ## What "synthetic" means here, precisely
 

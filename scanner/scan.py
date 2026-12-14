@@ -686,10 +686,10 @@ RE_GHA_PR_TARGET = re.compile(rb"^\s*(?:on\s*:|.*)\bpull_request_target\b", re.M
 
 class Finding(object):
     __slots__ = ("severity", "rule", "path", "line", "excerpt", "message",
-                 "extra")
+                 "extra", "details")
 
     def __init__(self, severity, rule, path, line, excerpt, message,
-                 extra=None):
+                 extra=None, details=None):
         self.severity = severity
         self.rule = rule
         self.path = path
@@ -697,6 +697,10 @@ class Finding(object):
         self.excerpt = excerpt or ""
         self.message = message
         self.extra = extra or {}
+        # One already-sanitised line per entry, printed in full under the
+        # finding. A notice that summarises many suppressions lists every one
+        # of them here, so no entry can hide behind the excerpt's length cap.
+        self.details = list(details or [])
 
     def as_dict(self):
         d = {
@@ -709,6 +713,8 @@ class Finding(object):
         }
         if self.extra:
             d.update(self.extra)
+        if self.details:
+            d["details"] = list(self.details)
         return d
 
     def sort_key(self):
@@ -734,45 +740,136 @@ def redact(raw, maxlen=EXCERPT_MAX):
 
 
 # --------------------------------------------------------------------------
-# Ignore file
+# Repo-supplied suppression (tree mode): ignore file and inline markers
 # --------------------------------------------------------------------------
+#
+# Both live INSIDE the repository under scan, so whoever can plant a payload
+# can plant a suppression beside it. They used to be absolute: an inline
+# `malware-scan: allow` on the payload line silenced every rule, CRITICAL
+# included, with no notice at all; a committed `.malwarescanignore` holding
+# `*` left one MEDIUM whose pattern list was cut at 160 characters. Both
+# reproduced as exit 0 on a JADESNOW-shaped vite.config.js.
+#
+# What the scanned repository may still do, and what it may not:
+#
+#   * It can NEVER suppress a hard finding: every CRITICAL, and every exact-
+#     indicator rule (IOC-*, which includes IOC-KNOWN-SHA256 and the HIGH
+#     IOC-ACTOR-HANDLE). Such a finding is reported at its own severity, and
+#     the refused attempt is recorded on it and in the notice.
+#   * It can NEVER suppress anything in a build-time file (build configs,
+#     package.json, npm/yarn rc files, .husky/, .github/workflows/): that is
+#     where this implant family lives, and a heuristic HIGH there is the only
+#     alarm a payload without a known indicator would raise.
+#   * An ignore pattern that is broad -- nothing but wildcards and
+#     separators (`*`, `**`, `/`, `*.*`), one matching more than half the
+#     files in the tree, or one matching a build-time file -- is REFUSED: it
+#     suppresses nothing and raises a HIGH SCAN-IGNORE-BROAD of its own,
+#     whether or not suppression is honoured, because shipping one is itself
+#     a sign of tampering.
+#   * Every other suppression -- a heuristic finding in an ordinary file --
+#     still works, and is listed individually (file, line, rule, severity,
+#     mechanism) under a MEDIUM SCAN-IGNORE-ACTIVE or SCAN-INLINE-ALLOW-ACTIVE.
+#     The list is printed in full, one line per entry, never cut short.
+#
+# --no-repo-suppression turns all of it off (safe-clone, scan-repo, this
+# repository's own self-scan); --no-inline-allow turns off only the markers
+# (the reusable CI workflow); --no-ignore-file turns off every suppression,
+# including the scanner's own-blob identity rule.
 
 IGNORE_FILENAMES = (".malwarescanignore",)
 INLINE_ALLOW = re.compile(rb"malware-scan:\s*allow")
+INLINE_ALLOW_LABEL = "inline 'malware-scan: allow'"
+
+# Files that run at install/build/commit time and that this implant family
+# is known to ride in. The repository under scan can never suppress a finding
+# in one of these, and an ignore pattern that matches one is refused.
+BUILD_TIME_BASENAMES = ("package.json", ".npmrc", ".yarnrc", ".yarnrc.yml",
+                        ".pnpmfile.cjs")
+
+# A pattern made of nothing but wildcards, separators and dots matches (or is
+# meant to match) everything: `*`, `**`, `/`, `.`, `*.*`, `**/*`, `?*`.
+_RE_TRIVIAL_PATTERN = re.compile(r"^[*?/.\[\]!\\]*$")
+
+
+def is_build_time_file(relpath):
+    rel = logical_name(relpath).replace("\\", "/")
+    if is_build_config(rel):
+        return True
+    if os.path.basename(rel) in BUILD_TIME_BASENAMES:
+        return True
+    parts = rel.split("/")
+    return ".husky" in parts[:-1] or rel.startswith(".github/workflows/")
+
+
+def is_hard(f):
+    """A finding the scanned repository can never suppress: every CRITICAL,
+    and every exact-indicator rule (IOC-*), whatever its severity."""
+    return f.severity == "CRITICAL" or f.rule.startswith("IOC-")
+
+
+def _entry(s, maxlen=200):
+    """One attacker-influenced field of a details line: sanitised, and capped
+    on its own so it cannot push the fields after it out of view."""
+    return redact(s, maxlen) if s else "''"
 
 
 class IgnoreSet(object):
-    def __init__(self, patterns=None, source=None):
+    def __init__(self, patterns=None, source=None, lines=None):
         self.patterns = list(patterns or [])
+        self.lines = list(lines or range(1, len(self.patterns) + 1))
         self.source = source
-        self.suppressed = collections.Counter()
+
+    @staticmethod
+    def pattern_matches(pat, relpath):
+        rel = relpath.replace("\\", "/")
+        p = pat.rstrip("/")
+        if fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p + "/*"):
+            return True
+        return fnmatch.fnmatch(os.path.basename(rel), p)
 
     def matches(self, relpath):
-        rel = relpath.replace("\\", "/")
-        for pat in self.patterns:
-            p = pat.rstrip("/")
-            if fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p + "/*"):
-                return True
-            if fnmatch.fnmatch(os.path.basename(rel), p):
-                return True
-        return False
+        return any(self.pattern_matches(p, relpath) for p in self.patterns)
 
     @classmethod
     def load(cls, root):
+        if not os.path.isdir(root):
+            return cls([], source=None)
         for fn in IGNORE_FILENAMES:
             p = os.path.join(root, fn)
             if os.path.isfile(p):
-                pats = []
+                pats, lines = [], []
                 try:
                     with open(p, "r", encoding="utf-8", errors="replace") as fh:
-                        for line in fh:
+                        for n, line in enumerate(fh, 1):
                             line = line.strip()
                             if line and not line.startswith("#"):
                                 pats.append(line)
+                                lines.append(n)
                 except OSError:
                     continue
-                return cls(pats, source=fn)
+                return cls(pats, source=fn, lines=lines)
         return cls([], source=None)
+
+    def judge(self, rels):
+        """One verdict per pattern, against every candidate file in the tree:
+        {pattern, line, matches: [rel], refused: reason or None}."""
+        total = len(rels)
+        out = []
+        for pat, ln in zip(self.patterns, self.lines):
+            hits = [r for r in rels if self.pattern_matches(pat, r)]
+            bt = [r for r in hits if is_build_time_file(r)]
+            reason = None
+            if _RE_TRIVIAL_PATTERN.match(pat):
+                reason = "matches every path"
+            elif bt:
+                reason = ("matches %d build-time file(s): %s"
+                          % (len(bt), ", ".join(_entry(r, 120) for r in bt)))
+            elif len(hits) >= 2 and len(hits) * 2 > total:
+                reason = ("matches %d of the %d files in the tree"
+                          % (len(hits), total))
+            out.append({"pattern": pat, "line": ln, "matches": hits,
+                        "build_time_matches": bt, "refused": reason})
+        return out
 
 
 # --------------------------------------------------------------------------
@@ -844,15 +941,16 @@ def shannon_entropy(bs):
 # Content rules
 # --------------------------------------------------------------------------
 
-def scan_bytes(relpath, data, opts, allow_lines=None):
-    """Apply all content rules to `data`. Returns a list of Finding."""
+def scan_bytes(relpath, data, opts):
+    """Apply all content rules to `data`. Returns a list of Finding.
+
+    Suppression is not decided here: cmd_tree applies it afterwards, per
+    finding, so every suppressed finding can be listed and none of the hard
+    ones can be suppressed at all."""
     out = []
-    allow_lines = allow_lines or set()
 
     def add(sev, rule, offset, msg, excerpt=None):
         ln = line_of_offset(data, offset)
-        if ln in allow_lines:
-            return
         ex = excerpt if excerpt is not None else line_at(data, offset)
         out.append(Finding(sev, rule, relpath, ln, redact(ex), msg))
 
@@ -936,7 +1034,7 @@ def scan_bytes(relpath, data, opts, allow_lines=None):
         # Long lines: hand-written configs do not have 300-char lines.
         hits = 0
         for ln_no, ln_bytes in enumerate(data.split(b"\n"), 1):
-            if len(ln_bytes) > opts.max_config_line and ln_no not in allow_lines:
+            if len(ln_bytes) > opts.max_config_line:
                 out.append(Finding(
                     "HIGH", "OBF-LONG-LINE", relpath, ln_no,
                     redact(ln_bytes),
@@ -970,8 +1068,6 @@ def scan_bytes(relpath, data, opts, allow_lines=None):
 
         # Hex/unicode escape density.
         for ln_no, ln_bytes in enumerate(data.split(b"\n"), 1):
-            if ln_no in allow_lines:
-                continue
             nhex = len(RE_HEXESC.findall(ln_bytes))
             nuni = len(RE_UESC.findall(ln_bytes))
             if nhex >= opts.min_hex_escapes or nuni >= opts.min_hex_escapes * 2:
@@ -1297,6 +1393,20 @@ def iter_files(root, opts):
             yield os.path.join(dirpath, name), rel
 
 
+def _supp_item(f, mechanism, **kw):
+    d = {"path": f.path, "line": f.line, "rule": f.rule,
+         "severity": f.severity, "mechanism": mechanism}
+    d.update(kw)
+    return d
+
+
+def _supp_line(verb, it, how):
+    """One details line: what, where, then how -- most important first."""
+    loc = "%s:%d" % (_entry(it["path"]), it["line"]) if it["line"] \
+        else _entry(it["path"])
+    return "%s %s %s at %s %s" % (verb, it["severity"], it["rule"], loc, how)
+
+
 def cmd_tree(args, opts):
     findings = []
     scanned = 0
@@ -1310,6 +1420,9 @@ def cmd_tree(args, opts):
         label = "" if isfile else (os.path.basename(root.rstrip("/")) or root)
         multi = len(args.paths) > 1 and label
 
+        def shown(rel):
+            return os.path.join(label, rel) if multi else rel
+
         # Visible, never silent: if the scanner is sitting inside the tree it
         # is scanning, the report says which directory it skipped, so nobody
         # has to wonder why a path went unscanned.
@@ -1322,31 +1435,51 @@ def cmd_tree(args, opts):
             findings.append(Finding(
                 "INFO", "SCAN-DIR-EXCLUDED", name, 1, "",
                 "excluded by --exclude-dir: %s" % name))
-        ignores = IgnoreSet.load(root) if opts.use_ignore_file \
-            else IgnoreSet([])
-        if ignores.patterns:
+
+        files = list(iter_files(root, opts))
+
+        # The ignore file is always READ and judged -- a repository that
+        # ships `*` is worth a HIGH whether or not we would have honoured it
+        # -- but only honoured when repo suppression is on, and then only
+        # its narrow patterns.
+        ignores = IgnoreSet.load(root)
+        src = shown(ignores.source) if ignores.source else None
+        verdicts = ignores.judge([rel for _a, rel in files]) \
+            if ignores.patterns else []
+        for v in verdicts:
+            if v["refused"]:
+                findings.append(Finding(
+                    "HIGH", "SCAN-IGNORE-BROAD", src, v["line"],
+                    redact(v["pattern"]),
+                    "ignore pattern refused, it suppresses nothing: it %s. "
+                    "A pattern this broad hides a payload as easily as a "
+                    "false positive; ignore the exact reviewed file instead"
+                    % v["refused"],
+                    extra={"pattern": v["pattern"],
+                           "matched_files": len(v["matches"]),
+                           "build_time_matches": v["build_time_matches"]}))
+        honoured = [v for v in verdicts if not v["refused"]] \
+            if opts.honor_ignore_file else []
+        if ignores.patterns and not opts.honor_ignore_file:
             findings.append(Finding(
-                "MEDIUM", "SCAN-IGNORE-ACTIVE",
-                os.path.join(label, ignores.source) if multi
-                else ignores.source, 1,
-                redact(", ".join(ignores.patterns)),
-                "%d ignore pattern(s) are suppressing findings in this tree"
-                % len(ignores.patterns)))
-        for abspath, rel in iter_files(root, opts):
-            display = os.path.join(label, rel) if multi else rel
-            if ignores.matches(rel):
-                ignores.suppressed[rel] += 1
-                continue
+                "INFO", "SCAN-IGNORE-NOT-HONORED", src, 1, "",
+                "%d pattern(s) in this repository's %s were not honoured: "
+                "repo-supplied suppression is disabled for this run"
+                % (len(ignores.patterns), ignores.source),
+                extra={"patterns": list(ignores.patterns)}))
+
+        supp = {"ignore": [], "inline": []}
+        refused = {"ignore": [], "inline": []}
+        self_items, self_entries = [], collections.Counter()
+
+        for abspath, rel in files:
+            display = shown(rel)
             data, truncated = read_text_file(abspath, opts.max_file_size)
             if data is None:
                 continue
             scanned += 1
-            allow_lines = set()
-            if INLINE_ALLOW.search(data):
-                for i, ln in enumerate(data.split(b"\n"), 1):
-                    if INLINE_ALLOW.search(ln):
-                        allow_lines.add(i)
-            fs = scan_bytes(display, data, opts, allow_lines)
+            content = scan_bytes(display, data, opts)
+            fs = list(content)
             base = os.path.basename(rel)
             if base == "package.json":
                 fs += scan_package_json(display, data, opts)
@@ -1366,12 +1499,141 @@ def cmd_tree(args, opts):
                 if digest:
                     for f in fs:
                         f.extra["sha256"] = digest
+
+            # 1. The installation's own files, byte for byte, at the path it
+            #    ships them under (self_blob_owner). Keyed on the RUNNING
+            #    scanner, not on anything the scanned tree says; never for a
+            #    known-bad digest; a truncated read is never trusted.
+            if fs and opts.trust_self_blobs and not truncated:
+                blob = git_blob_id(data)
+                owner = self_blob_owner(rel, blob, opts)
+                if owner:
+                    for f in fs:
+                        self_items.append(_supp_item(
+                            f, "self-blob", blob=blob, scanner_path=owner))
+                    self_entries[(display, blob, owner)] += len(fs)
+                    fs = []
+
+            # 2. The repository's ignore file: narrow patterns only, soft
+            #    findings only.
+            pat = next((v for v in honoured
+                        if IgnoreSet.pattern_matches(v["pattern"], rel)),
+                       None) if fs else None
+            if pat:
+                how = "by pattern %s (%s:%d)" % (_entry(pat["pattern"], 120),
+                                                 ignores.source, pat["line"])
+                kept = []
+                for f in fs:
+                    it = _supp_item(f, "ignore-file", pattern=pat["pattern"],
+                                    source=src, source_line=pat["line"])
+                    if is_hard(f):
+                        why = ("exact indicator, the scanned repository "
+                               "cannot suppress it")
+                        it["refused"] = why
+                        refused["ignore"].append(it)
+                        f.extra["suppression_refused"] = "%s: %s" % (how, why)
+                        f.details.append(_supp_line(
+                            "suppression refused:", it, "%s; %s" % (how, why)))
+                        kept.append(f)
+                    else:
+                        supp["ignore"].append(it)
+                fs = kept
+
+            # 3. Inline markers, on the finding's own line, for the content
+            #    rules -- the scope they always had.
+            if fs and opts.honor_inline_allow and INLINE_ALLOW.search(data):
+                marked = set(i for i, ln in enumerate(data.split(b"\n"), 1)
+                             if INLINE_ALLOW.search(ln))
+                own = set(id(f) for f in content)
+                kept = []
+                for f in fs:
+                    if id(f) not in own or f.line not in marked:
+                        kept.append(f)
+                        continue
+                    it = _supp_item(f, "inline-allow")
+                    why = None
+                    if is_hard(f):
+                        why = ("exact indicator, the scanned repository "
+                               "cannot suppress it")
+                    elif is_build_time_file(rel):
+                        why = ("build-time file, the scanned repository "
+                               "cannot suppress findings in it")
+                    if why:
+                        it["refused"] = why
+                        refused["inline"].append(it)
+                        f.extra["suppression_refused"] = "%s: %s" % (
+                            INLINE_ALLOW_LABEL, why)
+                        f.details.append(_supp_line(
+                            "suppression refused:", it,
+                            "by %s; %s" % (INLINE_ALLOW_LABEL, why)))
+                        kept.append(f)
+                    else:
+                        supp["inline"].append(it)
+                fs = kept
+
             if truncated:
                 fs.append(Finding(
                     "LOW", "SCAN-TRUNCATED", display, 1, "",
                     "file larger than --max-file-size; only the first %d "
                     "bytes were scanned" % opts.max_file_size))
             findings.extend(fs)
+
+        # Every suppression is listed, one line per finding, in full.
+        if ignores.patterns and opts.honor_ignore_file:
+            details = []
+            for v in verdicts:
+                details.append("pattern %s:%d %s: %s" % (
+                    ignores.source, v["line"], _entry(v["pattern"], 120),
+                    ("REFUSED, " + v["refused"]) if v["refused"]
+                    else "honoured, matches %d file(s)" % len(v["matches"])))
+            for it in supp["ignore"]:
+                details.append(_supp_line("suppressed", it, "by pattern %s "
+                                          "(%s:%d)" % (
+                                              _entry(it["pattern"], 120),
+                                              ignores.source,
+                                              it["source_line"])))
+            for it in refused["ignore"]:
+                details.append(_supp_line("NOT suppressed", it, "(%s)"
+                                          % it["refused"]))
+            findings.append(Finding(
+                "MEDIUM", "SCAN-IGNORE-ACTIVE", src, 1,
+                "%d pattern(s), %d finding(s) suppressed, %d refused"
+                % (len(ignores.patterns), len(supp["ignore"]),
+                   len(refused["ignore"])),
+                "this repository's %s suppressed %d finding(s); every "
+                "pattern and every suppressed finding is listed below. "
+                "CRITICAL and exact-indicator findings, build-time files and "
+                "broad patterns are never suppressed"
+                % (ignores.source, len(supp["ignore"])),
+                extra={"patterns": [
+                    {"pattern": v["pattern"], "line": v["line"],
+                     "matched_files": len(v["matches"]),
+                     "refused": v["refused"]} for v in verdicts],
+                    "suppressed": supp["ignore"],
+                    "refused": refused["ignore"]},
+                details=details))
+        if supp["inline"] or refused["inline"]:
+            details = [_supp_line("suppressed", it, "by " + INLINE_ALLOW_LABEL)
+                       for it in supp["inline"]]
+            details += [_supp_line("NOT suppressed", it, "(%s)"
+                                   % it["refused"])
+                        for it in refused["inline"]]
+            findings.append(Finding(
+                "MEDIUM", "SCAN-INLINE-ALLOW-ACTIVE", label or ".", 0,
+                "%d finding(s) suppressed, %d refused"
+                % (len(supp["inline"]), len(refused["inline"])),
+                "%s markers in this tree suppressed %d finding(s); each is "
+                "listed below. They never suppress CRITICAL or exact-"
+                "indicator findings, nor anything in a build-time file; "
+                "--no-repo-suppression ignores them"
+                % (INLINE_ALLOW_LABEL, len(supp["inline"])),
+                extra={"suppressed": supp["inline"],
+                       "refused": refused["inline"]},
+                details=details))
+        if self_entries:
+            findings.append(self_blob_notice(root, self_entries, "finding(s)",
+                                             items=self_items))
+
         if not opts.skip_git_dir:
             findings.extend(scan_git_dir(root, label if multi else "", opts))
             findings.extend(scan_gitlinks(root, label if multi else "", opts))
@@ -1435,7 +1697,7 @@ def chunked(seq, n):
 
 
 # --------------------------------------------------------------------------
-# The scanner's own blobs (history / commits self-scan)
+# The scanner's own blobs (tree / history / commits self-scan)
 # --------------------------------------------------------------------------
 
 # `history` and `commits` read git objects, not a working tree, so neither the
@@ -1443,6 +1705,16 @@ def chunked(seq, n):
 # scanner's own repository -- its IOC docs, rule tables and positive fixtures
 # -- as malware. That made the scanner impossible to safe-clone:
 # `clone --no-checkout` -> `history` -> 70 CRITICAL -> checkout refused.
+#
+# `tree` uses the same rule, on the file's bytes as read from disk: it is how
+# this repository passes `tree . --no-repo-suppression` without trusting its
+# own ignore file, which can no longer suppress a CRITICAL anyway. When the
+# scanned tree IS the running installation every committed file qualifies --
+# unavoidable, since whoever controls that tree controls the scanner too --
+# but an uncommitted change is a different blob and is reported. A scanner
+# the scanned repository supplies itself is the same thing from the other
+# side, which is why the reusable workflow no longer runs a vendored one by
+# default.
 #
 # The suppression is keyed on what the scanned repository cannot forge: the
 # exact bytes (git blob id) of a file the RUNNING installation itself ships,
@@ -1610,7 +1882,7 @@ def self_blob_index():
 def self_blob_owner(path, blob, opts):
     """The scanner path whose exact bytes `blob` is, found at `path` in the
     scanned repository -- or None, meaning scan it as usual."""
-    if not blob or not opts.use_ignore_file:
+    if not blob or not getattr(opts, "trust_self_blobs", True):
         return None
     index, _src = self_blob_index()
     ent = index.get(blob)
@@ -1627,22 +1899,33 @@ def self_blob_owner(path, blob, opts):
     return None
 
 
-def self_blob_notice(repo, entries, unit):
+def self_blob_notice(repo, entries, unit, items=None):
     """The MEDIUM that makes a self-blob suppression visible. `entries` is
-    {(path, blob, scanner_path): count}."""
+    {(path, blob, scanner_path): count}; `items` (tree mode) is one dict per
+    suppressed finding, with its line, rule and severity. Every path -- and
+    in tree mode every finding -- is listed in full in `details`."""
     paths = sorted({p for p, _b, _t in entries})
     total = sum(entries.values())
+    if items is None:
+        listed = [{"path": p, "blob": b, "scanner_path": t, "count": n}
+                  for (p, b, t), n in sorted(entries.items())]
+        details = ["suppressed %d %s at %s: blob %s = the scanner's own %s"
+                   % (e["count"], unit, _entry(e["path"]), e["blob"][:12],
+                      e["scanner_path"]) for e in listed]
+    else:
+        listed = list(items)
+        details = [_supp_line("suppressed", it, "(blob %s = the scanner's own "
+                              "%s)" % (it["blob"][:12], it["scanner_path"]))
+                   for it in listed]
     return Finding(
         "MEDIUM", "SCAN-SELF-BLOBS-SUPPRESSED", repo, 0,
-        redact(", ".join(paths)),
+        "%d %s on %d path(s)" % (total, unit, len(paths)),
         "%d %s on %d path(s) suppressed: each blob is byte-identical to a "
-        "file the installed scanner ships at that path (%s); "
-        "--no-ignore-file shows them"
+        "file the installed scanner ships at that path (%s); every one is "
+        "listed below; --no-ignore-file shows them"
         % (total, unit, len(paths), self_blob_index()[1]),
-        extra={"suppressed": [
-            {"path": p, "blob": b, "scanner_path": t, "count": n}
-            for (p, b, t), n in sorted(entries.items())],
-            "tool_root": TOOL_ROOT})
+        extra={"suppressed": listed, "tool_root": TOOL_ROOT},
+        details=details)
 
 
 # --------------------------------------------------------------------------
@@ -1796,7 +2079,7 @@ def cmd_history(args, opts):
     # Drop hits whose blob is byte-identical to the scanner's own file at
     # that path (see self_blob_owner), per commit: the same path in another
     # commit, with other bytes, is still reported.
-    if hits and opts.use_ignore_file:
+    if hits and opts.trust_self_blobs:
         keys = sorted(hits)
         inp = "".join("%s:%s\n" % k for k in keys).encode("utf-8", "replace")
         rc, out, _ = git(repo, ["cat-file",
@@ -2286,6 +2569,8 @@ def report_text(findings, meta, opts):
         lines.append("           %s" % f.message)
         if f.excerpt:
             lines.append("           | %s" % f.excerpt)
+        for d in f.details:
+            lines.append("           - %s" % redact(d, 2000))
         lines.append("")
     summary = "  ".join("%s=%d" % (s, counts.get(s, 0))
                         for s in reversed(SEVERITIES) if counts.get(s))
@@ -2304,6 +2589,8 @@ def report_github(findings, meta, opts):
         msg = f.message
         if f.excerpt:
             msg += " || " + f.excerpt
+        for d in f.details:
+            msg += "\n- " + redact(d, 2000)
         msg = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         title = title.replace("%", "%25")
         path = f.path or "."
@@ -2527,11 +2814,57 @@ def _build_self_blob_fixture(tmp, _fixtures_root):
     return tmp
 
 
+def _export_tool_tree(dest):
+    """Write the running installation's files into `dest`: its git HEAD when
+    TOOL_ROOT is a git work tree (read-only plumbing), else its files on
+    disk. Returns which."""
+    top = _tool_git_root()
+    if top:
+        rc, out, _ = git(top, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+                         check=False, timeout=60)
+        recs = []
+        for rec in out.split(b"\0") if rc == 0 else []:
+            meta, sep, path = rec.partition(b"\t")
+            parts = meta.split()
+            if sep and len(parts) == 3 and parts[0] in (b"100644", b"100755"):
+                recs.append((parts[2].decode("ascii"),
+                             path.decode("utf-8", "replace")))
+        if recs:
+            rc, out, _ = git(top, ["cat-file", "--batch"], check=False,
+                             timeout=120, input_bytes="".join(
+                                 b + "\n" for b, _p in recs).encode("ascii"))
+            pos = 0
+            for _b, rel in recs:
+                nl = out.find(b"\n", pos)
+                size = int(out[pos:nl].split()[2])
+                body = out[nl + 1:nl + 1 + size]
+                pos = nl + 1 + size + 1
+                fp = os.path.join(dest, rel)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, "wb") as fh:
+                    fh.write(body)
+            return "git HEAD"
+    import shutil
+    shutil.rmtree(dest)
+    shutil.copytree(TOOL_ROOT, dest, symlinks=True,
+                    ignore=shutil.ignore_patterns(*_SELF_SKIP_DIRS))
+    return "files on disk"
+
+
 def _finding_matches(spec, f):
-    """rule / path / severity compare to the finding's own fields; any other
-    key (e.g. carrier_commits) to its JSON extras."""
-    return all((getattr(f, k) if k in ("rule", "path", "severity")
+    """rule / path / severity / line compare to the finding's own fields; any
+    other key (e.g. carrier_commits) to its JSON extras."""
+    return all((getattr(f, k) if k in ("rule", "path", "severity", "line")
                 else f.extra.get(k)) == v for k, v in spec.items())
+
+
+def _notice_entries(findings, key):
+    """Every entry the suppression notices list under extra[key]
+    ("suppressed" or "refused")."""
+    return [e for f in findings
+            if f.rule in ("SCAN-IGNORE-ACTIVE", "SCAN-INLINE-ALLOW-ACTIVE",
+                          "SCAN-SELF-BLOBS-SUPPRESSED")
+            for e in f.extra.get(key, [])]
 
 
 def _finding_assertions(case, findings):
@@ -2561,6 +2894,20 @@ def _finding_assertions(case, findings):
     for p in case.get("forbid_self_suppressed", []):
         if p in supp:
             detail.append("suppressed as the scanner's own blob: %s" % p)
+    # `expect_suppressed` / `forbid_suppressed` / `expect_refused`: specs
+    # matched against the entries the notices list, so "suppressed, but
+    # visibly, with its file, line, rule and mechanism" is asserted, not
+    # assumed.
+    for key, want, verb in (("suppressed", True, "expect_suppressed"),
+                            ("suppressed", False, "forbid_suppressed"),
+                            ("refused", True, "expect_refused")):
+        ents = _notice_entries(findings, key)
+        for spec in case.get(verb, []):
+            hit = any(all(e.get(k) == v for k, v in spec.items())
+                      for e in ents)
+            if hit != want:
+                detail.append("%s %s not satisfied" % (
+                    verb, json.dumps(spec, sort_keys=True)))
     return detail
 
 
@@ -2607,7 +2954,10 @@ def cmd_selftest(args, opts):
             time_budget=opts.time_budget, grep_batch=opts.grep_batch,
             grep_timeout=opts.grep_timeout,
             max_diff_bytes=opts.max_diff_bytes,
-            no_ignore_file=True, skip_git_dir=True,
+            no_ignore_file=case.get("no_ignore_file", True),
+            no_repo_suppression=case.get("no_repo_suppression", False),
+            no_inline_allow=case.get("no_inline_allow", False),
+            skip_git_dir=True,
             extra_hashes=(os.path.join(root, case["extra_hashes"])
                           if case.get("extra_hashes") else None),
             actors=(os.path.join(root, case["actors"])
@@ -2785,6 +3135,79 @@ def cmd_selftest(args, opts):
             passed += 1
             print("  PASS  %-46s (%s)" % (sb["name"],
                                           "deleted path not trusted"))
+
+    # ---- the scanner's own tree, with no repo-supplied suppression ---------
+    # This repository necessarily contains what it hunts for. It used to pass
+    # `tree .` only through its own .malwarescanignore -- the very mechanism a
+    # hostile repository could abuse. It must now pass with repo suppression
+    # OFF, on the own-blob identity rule alone; fail with every suppression
+    # off; and report one changed byte. Scanned as an export of TOOL_ROOT's
+    # HEAD (or its files, with no git), so uncommitted work cannot flip it.
+    st = spec.get("self_tree_case")
+    if st:
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="malware-scan-selftest-selftree-")
+        detail = []
+        try:
+            how = _export_tool_tree(tmp)
+
+            def run(**kw):
+                a = _A()
+                a.paths = [tmp]
+                o = make_opts(argparse.Namespace(
+                    fail_on="HIGH", min_severity="INFO", skip_git_dir=True,
+                    **kw))
+                res, rc = cmd_tree(a, o)
+                return res[0] if rc != 2 and res else None
+
+            def worst(fs):
+                return max([SEV_RANK[f.severity] for f in fs] or [-1])
+
+            fs = run(no_repo_suppression=True)
+            if fs is None:
+                detail.append("scanner error")
+            else:
+                if worst(fs) >= SEV_RANK["HIGH"]:
+                    bad = [f for f in fs if SEV_RANK[f.severity] >=
+                           SEV_RANK["HIGH"]]
+                    detail.append("own tree (%s) fails with repo suppression "
+                                  "off: %s" % (how, "; ".join(
+                                      "%s %s @%s:%d" % (f.severity, f.rule,
+                                                        f.path, f.line)
+                                      for f in bad[:6])))
+                if not any(f.rule == "SCAN-SELF-BLOBS-SUPPRESSED" for f in fs):
+                    detail.append("no SCAN-SELF-BLOBS-SUPPRESSED notice")
+                if any(f.rule in ("SCAN-IGNORE-ACTIVE",
+                                  "SCAN-INLINE-ALLOW-ACTIVE") for f in fs):
+                    detail.append("repo suppression was honoured")
+            fs = run(no_ignore_file=True)
+            if fs is not None and worst(fs) != SEV_RANK["CRITICAL"]:
+                detail.append("--no-ignore-file did not report the "
+                              "scanner's own indicators")
+            rel = st["tamper"]
+            fp = os.path.join(tmp, rel)
+            with open(fp, "rb") as fh:
+                body = fh.read()
+            with open(fp, "wb") as fh:
+                fh.write(body.replace(st["tamper_from"].encode(),
+                                      st["tamper_to"].encode(), 1))
+            fs = run(no_repo_suppression=True) or []
+            if not any(f.path == rel and f.severity == "CRITICAL"
+                       for f in fs):
+                detail.append("one changed byte in %s was not reported" % rel)
+        except (OSError, subprocess.CalledProcessError, GitError) as exc:
+            detail.append("could not export the scanner: %s" % exc)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if detail:
+            failed += 1
+            print("  FAIL  %-46s %s" % (st["name"], "; ".join(detail)))
+            failures.append("%s: %s" % (st["name"], "; ".join(detail)))
+        else:
+            passed += 1
+            print("  PASS  %-46s (%s)" % (st["name"],
+                                          "own-blob identity only"))
 
     # ---- the tool-checkout case ------------------------------------------
     # The reusable workflow checks the scanner out INSIDE the repository under
@@ -2972,7 +3395,15 @@ def make_opts(ns):
     o.grep_batch = getattr(ns, "grep_batch", 150)
     o.grep_timeout = getattr(ns, "grep_timeout", 300)
     o.max_diff_bytes = getattr(ns, "max_diff_bytes", 20 * 1024 * 1024)
-    o.use_ignore_file = not getattr(ns, "no_ignore_file", False)
+    no_ignore = bool(getattr(ns, "no_ignore_file", False))
+    no_repo = no_ignore or bool(getattr(ns, "no_repo_suppression", False))
+    # --no-ignore-file: every suppression off, the scanner's own-blob identity
+    # included. --no-repo-suppression: everything the scanned repository
+    # supplies (ignore file, inline markers) off. --no-inline-allow: markers.
+    o.trust_self_blobs = not no_ignore
+    o.honor_ignore_file = not no_repo
+    o.honor_inline_allow = not (no_repo or
+                                getattr(ns, "no_inline_allow", False))
     o.skip_git_dir = getattr(ns, "skip_git_dir", False)
     o.extra_hashes = load_extra_hashes(getattr(ns, "extra_hashes", None))
     o.actors = load_actors(getattr(ns, "actors", None))
@@ -3004,9 +3435,18 @@ def add_common(p):
     p.add_argument("--max-hits-per-rule", type=int, default=5)
     p.add_argument("--no-ignore-file", action="store_true",
                    help="disable every suppression: ignore "
-                        ".malwarescanignore entirely, and (history, commits) "
-                        "also report blobs byte-identical to the scanner's "
-                        "own files")
+                        ".malwarescanignore and inline 'malware-scan: allow' "
+                        "markers, and also report files and blobs "
+                        "byte-identical to the scanner's own files")
+    p.add_argument("--no-repo-suppression", action="store_true",
+                   help="(tree) trust no suppression the scanned repository "
+                        "supplies: neither its .malwarescanignore nor inline "
+                        "'malware-scan: allow' markers. The scanner's "
+                        "own-blob identity rule still applies. Use for any "
+                        "repository you do not control")
+    p.add_argument("--no-inline-allow", action="store_true",
+                   help="(tree) ignore inline 'malware-scan: allow' markers "
+                        "but still honour narrow .malwarescanignore patterns")
     p.add_argument("--extra-hashes", metavar="FILE",
                    help="file of additional known-bad sha256 digests, one "
                         "per line, optionally followed by a description")

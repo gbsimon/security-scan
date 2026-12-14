@@ -212,6 +212,216 @@
       "expect_clean": true,
       "clean_below": "INFO",
       "forbid_rules": ["IOC-ACTOR-HANDLE", "IOC-ACTOR-EMAIL"]
+    },
+    {
+      "name": "suppression/inline allow on an IOC line is still CRITICAL",
+      "_comment": [
+        "An inline 'malware-scan: allow' on the payload line used to",
+        "exempt it from every rule, CRITICAL included, with no notice:",
+        "tree mode exited 0. The marker is now refused on exact",
+        "indicators and in build-time files, and the refusal is listed."
+      ],
+      "path": "fixtures/positive/suppression/inline-ioc",
+      "no_ignore_file": false,
+      "expect_max_severity": "CRITICAL",
+      "expect_findings": [
+        {
+          "rule": "IOC-JADESNOW-CHARCODE127",
+          "severity": "CRITICAL",
+          "path": "src/loader.js",
+          "line": 4
+        },
+        {
+          "rule": "OBF-LONG-LINE",
+          "severity": "HIGH",
+          "path": "vite.config.js",
+          "line": 5
+        },
+        {"rule": "SCAN-INLINE-ALLOW-ACTIVE", "severity": "MEDIUM"}
+      ],
+      "expect_refused": [
+        {
+          "path": "src/loader.js",
+          "line": 4,
+          "rule": "IOC-JADESNOW-CHARCODE127",
+          "mechanism": "inline-allow"
+        },
+        {
+          "path": "vite.config.js",
+          "line": 5,
+          "rule": "OBF-LONG-LINE",
+          "mechanism": "inline-allow"
+        }
+      ],
+      "forbid_suppressed": [
+        {"path": "src/loader.js"},
+        {"path": "vite.config.js"}
+      ]
+    },
+    {
+      "name": "suppression/inline allow on a heuristic: suppressed, listed",
+      "path": "fixtures/positive/suppression/inline-heuristic",
+      "no_ignore_file": false,
+      "expect_max_severity": "MEDIUM",
+      "expect_rules": ["SCAN-INLINE-ALLOW-ACTIVE"],
+      "forbid_rules": ["EXEC-REMOTE-PIPE-SHELL"],
+      "expect_suppressed": [
+        {
+          "path": "scripts/setup.sh",
+          "line": 3,
+          "rule": "EXEC-REMOTE-PIPE-SHELL",
+          "severity": "HIGH",
+          "mechanism": "inline-allow"
+        }
+      ]
+    },
+    {
+      "name": "suppression/--no-repo-suppression ignores inline allows",
+      "path": "fixtures/positive/suppression/inline-heuristic",
+      "no_ignore_file": false,
+      "no_repo_suppression": true,
+      "expect_max_severity": "HIGH",
+      "expect_findings": [
+        {
+          "rule": "EXEC-REMOTE-PIPE-SHELL",
+          "severity": "HIGH",
+          "path": "scripts/setup.sh",
+          "line": 3
+        }
+      ],
+      "forbid_rules": ["SCAN-INLINE-ALLOW-ACTIVE"]
+    },
+    {
+      "name": "suppression/--no-ignore-file ignores inline allows too",
+      "path": "fixtures/positive/suppression/inline-heuristic",
+      "no_ignore_file": true,
+      "expect_max_severity": "HIGH",
+      "expect_rules": ["EXEC-REMOTE-PIPE-SHELL"],
+      "forbid_rules": ["SCAN-INLINE-ALLOW-ACTIVE"]
+    },
+    {
+      "name": "suppression/--no-inline-allow ignores inline allows",
+      "path": "fixtures/positive/suppression/inline-heuristic",
+      "no_ignore_file": false,
+      "no_inline_allow": true,
+      "expect_max_severity": "HIGH",
+      "expect_rules": ["EXEC-REMOTE-PIPE-SHELL"],
+      "forbid_rules": ["SCAN-INLINE-ALLOW-ACTIVE"]
+    },
+    {
+      "name": "suppression/ignore '*' cannot hide an IOC, raises HIGH",
+      "_comment": [
+        "A committed .malwarescanignore holding '*' used to suppress",
+        "every content finding, leaving one MEDIUM whose pattern list",
+        "was cut at 160 characters -- after the harmless entries, so",
+        "the '*' itself never showed. Now: refused, HIGH at its line,",
+        "and the IOC it was meant to hide is reported."
+      ],
+      "path": "fixtures/positive/suppression/ignore-star",
+      "no_ignore_file": false,
+      "expect_max_severity": "CRITICAL",
+      "expect_findings": [
+        {
+          "rule": "IOC-JADESNOW-CHARCODE127",
+          "severity": "CRITICAL",
+          "path": "vite.config.js"
+        },
+        {
+          "rule": "SCAN-IGNORE-BROAD",
+          "severity": "HIGH",
+          "path": ".malwarescanignore",
+          "line": 9,
+          "pattern": "*"
+        },
+        {"rule": "SCAN-IGNORE-ACTIVE", "severity": "MEDIUM"}
+      ],
+      "forbid_suppressed": [{"path": "vite.config.js"}]
+    },
+    {
+      "name": "suppression/ignore '*' is HIGH even when not honoured",
+      "path": "fixtures/positive/suppression/ignore-star",
+      "no_ignore_file": false,
+      "no_repo_suppression": true,
+      "expect_findings": [
+        {"rule": "SCAN-IGNORE-BROAD", "severity": "HIGH", "line": 9},
+        {"rule": "SCAN-IGNORE-NOT-HONORED", "severity": "INFO"}
+      ],
+      "forbid_rules": ["SCAN-IGNORE-ACTIVE"]
+    },
+    {
+      "name": "suppression/ignoring a build config or most of the tree",
+      "path": "fixtures/positive/suppression/ignore-buildconfig",
+      "no_ignore_file": false,
+      "expect_max_severity": "HIGH",
+      "expect_findings": [
+        {
+          "rule": "SCAN-IGNORE-BROAD",
+          "severity": "HIGH",
+          "line": 3,
+          "pattern": "vite.config.js"
+        },
+        {
+          "rule": "SCAN-IGNORE-BROAD",
+          "severity": "HIGH",
+          "line": 4,
+          "pattern": "src/*"
+        },
+        {
+          "rule": "OBF-LONG-LINE",
+          "severity": "HIGH",
+          "path": "vite.config.js"
+        }
+      ],
+      "forbid_suppressed": [{"path": "vite.config.js"}]
+    },
+    {
+      "name": "suppression/narrow ignore (real callers' shape) works, listed",
+      "_comment": [
+        "The two real callers ignore one reviewed file each: a vendored",
+        "eval-packed SDK (a heuristic HIGH) and a README whose padded",
+        "table only ever tripped the commits-mode diff check. That",
+        "keeps working, and each suppressed finding is listed."
+      ],
+      "path": "fixtures/positive/suppression/ignore-narrow",
+      "no_ignore_file": false,
+      "expect_max_severity": "MEDIUM",
+      "expect_rules": ["SCAN-IGNORE-ACTIVE"],
+      "forbid_rules": ["OBF-DANGEROUS-API", "SCAN-IGNORE-BROAD"],
+      "expect_suppressed": [
+        {
+          "path": "scripts/api.js",
+          "rule": "OBF-DANGEROUS-API",
+          "severity": "HIGH",
+          "mechanism": "ignore-file",
+          "pattern": "scripts/api.js",
+          "source_line": 6
+        }
+      ]
+    },
+    {
+      "name": "suppression/narrow ignore still works under CI's flags",
+      "path": "fixtures/positive/suppression/ignore-narrow",
+      "no_ignore_file": false,
+      "no_inline_allow": true,
+      "expect_max_severity": "MEDIUM",
+      "forbid_rules": ["OBF-DANGEROUS-API"],
+      "expect_suppressed": [{"path": "scripts/api.js", "rule": "OBF-DANGEROUS-API"}]
+    },
+    {
+      "name": "suppression/--no-repo-suppression ignores the ignore file",
+      "path": "fixtures/positive/suppression/ignore-narrow",
+      "no_ignore_file": false,
+      "no_repo_suppression": true,
+      "expect_max_severity": "HIGH",
+      "expect_findings": [
+        {
+          "rule": "OBF-DANGEROUS-API",
+          "severity": "HIGH",
+          "path": "scripts/api.js"
+        },
+        {"rule": "SCAN-IGNORE-NOT-HONORED", "severity": "INFO"}
+      ],
+      "forbid_rules": ["SCAN-IGNORE-ACTIVE"]
     }
   ],
   "gitlink_case": {
@@ -232,6 +442,17 @@
       "private repo's history holds real samples at since-deleted paths."
     ],
     "name": "self-blobs/a path deleted from HEAD is not trusted"
+  },
+  "self_tree_case": {
+    "_comment": [
+      "This repository passes `tree .` with every repo-supplied",
+      "suppression off, on the own-blob identity rule alone; fails",
+      "with --no-ignore-file; and reports a one-byte change."
+    ],
+    "name": "tree/the scanner's own tree, no repo suppression",
+    "tamper": "tests/fixtures/positive/jadesnow-shape/vite.config.js",
+    "tamper_from": "Inert by construction.",
+    "tamper_to": "Inert by construction!"
   },
   "tool_checkout_case": {
     "_comment": [
