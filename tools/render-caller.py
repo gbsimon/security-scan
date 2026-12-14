@@ -152,9 +152,11 @@ def render(template_text, uses, trusted_authors, fail_on):
         raise RenderError("trusted_authors did not take")
     if ("fail_on: " + yaml_dq(fail_on)) not in text:
         raise RenderError("fail_on did not take")
-    for needed in ("name: malware-scan", "jobs:", "secrets: inherit"):
+    for needed in ("name: malware-scan", "jobs:"):
         if needed not in text:
             raise RenderError("rendered caller lost %r" % needed)
+    if "secrets: inherit" in text:
+        raise RenderError("secrets: inherit must not be rendered")
     if "\r" in text:
         raise RenderError("CR in rendered output; endings must be LF")
     return text
