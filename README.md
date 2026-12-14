@@ -54,10 +54,20 @@ Exit codes: `0` clean, `1` findings at or above `--fail-on` (default `HIGH`),
 `2` error.
 
 The scanner never reports itself. `tree` skips its own install directory
-(`SCAN-SELF-EXCLUDED`); `history` and `commits` skip only blobs
-byte-identical to files the running scanner ships, and say so in a MEDIUM
-`SCAN-SELF-BLOBS-SUPPRESSED` (see `docs/RUNBOOK.md`, "Tuning and
-suppression"). `--no-ignore-file` disables every suppression.
+(`SCAN-SELF-EXCLUDED`); all three modes skip only files and blobs
+byte-identical to files the running scanner ships, and list every one in a
+MEDIUM `SCAN-SELF-BLOBS-SUPPRESSED` (see `docs/RUNBOOK.md`, "Tuning and
+suppression").
+
+The repository under scan cannot suppress a CRITICAL or exact-indicator
+(`IOC-*`) finding, nor anything in a build config, `package.json`, npm/yarn rc,
+`.husky/` or workflow file: not with an inline `malware-scan: allow`, not with
+a `.malwarescanignore`. A broad ignore pattern (`*`, most of the tree, a build
+config) is refused and raises a HIGH `SCAN-IGNORE-BROAD`. Whatever it may
+still suppress -- a heuristic in an ordinary file -- is listed finding by
+finding. `--no-repo-suppression` trusts nothing the repository supplies
+(`safe-clone` and `scan-repo` always pass it); `--no-ignore-file` disables
+every suppression, the self-blob rule included.
 
 The scanner lives in the **public** repo `gbsimon/security-scan`, so a caller
 needs **no token**: any repo, in any org or none, can check it out with the
