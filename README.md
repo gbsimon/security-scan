@@ -53,6 +53,12 @@ docs/MULTI-ORG.md                covering several orgs and personal repos
 Exit codes: `0` clean, `1` findings at or above `--fail-on` (default `HIGH`),
 `2` error.
 
+The scanner never reports itself. `tree` skips its own install directory
+(`SCAN-SELF-EXCLUDED`); `history` and `commits` skip only blobs
+byte-identical to files the running scanner ships, and say so in a MEDIUM
+`SCAN-SELF-BLOBS-SUPPRESSED` (see `docs/RUNBOOK.md`, "Tuning and
+suppression"). `--no-ignore-file` disables every suppression.
+
 The scanner lives in the **public** repo `gbsimon/security-scan`, so a caller
 needs **no token**: any repo, in any org or none, can check it out with the
 built-in `GITHUB_TOKEN`. That is the whole reason it is public — personal

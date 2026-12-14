@@ -225,6 +225,14 @@
     "path": "wp-content/themes/eversaplus"
   },
 
+  "self_blob_history_case": {
+    "_comment": [
+      "history/commits trust a blob only if it is a version, in the running",
+      "scanner's own HEAD ancestry, of a path its HEAD tree still has. The",
+      "private repo's history holds real samples at since-deleted paths."
+    ],
+    "name": "self-blobs/a path deleted from HEAD is not trusted"
+  },
   "tool_checkout_case": {
     "_comment": [
       "The reusable workflow checks this repo out into the repo under test as",
@@ -359,6 +367,125 @@
       "actors": "fixtures/test-actors.txt",
       "expect_rules": ["COMMIT-KNOWN-BAD-AUTHOR"],
       "expect_max_severity": "CRITICAL"
+    },
+    {
+      "name": "history/the scanner's own blobs: suppressed, visibly",
+      "fixture": "self-blobs",
+      "_comment": [
+        "fx/self-blobs commits byte-exact copies of the scanner's own",
+        "fixtures; fx/self-blobs-tampered then changes ONE byte of one.",
+        "Suppressed: the exact copy at the scanner's path and at a vendored",
+        "copy's path, listed by a MEDIUM notice. Still CRITICAL: the tampered",
+        "blob (one carrier: only the tampered commit, not the exact one) and",
+        "the exact lifecycle fixture as a root package.json, a path the",
+        "scanner does not own."
+      ],
+      "mode": "history",
+      "no_ignore_file": false,
+      "expect_max_severity": "CRITICAL",
+      "expect_findings": [
+        {"rule": "SCAN-SELF-BLOBS-SUPPRESSED", "severity": "MEDIUM"},
+        {"rule": "HIST-IOC-JADESNOW-CHARCODE127", "severity": "CRITICAL",
+         "path": "tests/fixtures/positive/jadesnow-shape/vite.config.js",
+         "carrier_commits": 1},
+        {"rule": "HIST-IOC-SPAWN-DETACHED-NODE", "severity": "CRITICAL",
+         "path": "package.json"}
+      ],
+      "forbid_findings": [
+        {"path": ".malware-scan-tool/tests/fixtures/positive/jadesnow-shape/vite.config.js"},
+        {"path": "tests/fixtures/positive/knownhash/vite.config.js"}
+      ],
+      "expect_self_suppressed": [
+        "tests/fixtures/positive/jadesnow-shape/vite.config.js",
+        ".malware-scan-tool/tests/fixtures/positive/jadesnow-shape/vite.config.js",
+        "tests/fixtures/positive/knownhash/vite.config.js"
+      ],
+      "forbid_self_suppressed": ["package.json"]
+    },
+    {
+      "name": "history/a known-bad digest is never the scanner's own",
+      "fixture": "self-blobs",
+      "_comment": [
+        "The same repo with the knownhash fixture's digest listed as",
+        "known-bad (--extra-hashes): its byte-exact copy is the scanner's",
+        "own blob at the scanner's own path, and is reported anyway. The",
+        "private repository's history holds two real samples; this is the",
+        "rule that keeps an identical blob from ever being trusted."
+      ],
+      "mode": "history",
+      "no_ignore_file": false,
+      "extra_hashes": "fixtures/test-hashes.txt",
+      "expect_findings": [
+        {"rule": "HIST-IOC-JADESNOW-CHARCODE127", "severity": "CRITICAL",
+         "path": "tests/fixtures/positive/knownhash/vite.config.js"}
+      ],
+      "expect_self_suppressed": [
+        ".malware-scan-tool/tests/fixtures/positive/jadesnow-shape/vite.config.js"
+      ],
+      "forbid_self_suppressed": [
+        "tests/fixtures/positive/knownhash/vite.config.js"
+      ]
+    },
+    {
+      "name": "history/--no-ignore-file reports the scanner's own blobs",
+      "fixture": "self-blobs",
+      "mode": "history",
+      "expect_findings": [
+        {"rule": "HIST-IOC-JADESNOW-CHARCODE127", "severity": "CRITICAL",
+         "path": "tests/fixtures/positive/jadesnow-shape/vite.config.js",
+         "carrier_commits": 2},
+        {"rule": "HIST-IOC-JADESNOW-CHARCODE127", "severity": "CRITICAL",
+         "path": ".malware-scan-tool/tests/fixtures/positive/jadesnow-shape/vite.config.js"}
+      ],
+      "forbid_rules": ["SCAN-SELF-BLOBS-SUPPRESSED"]
+    },
+    {
+      "name": "commits/diff of the scanner's own blobs is suppressed",
+      "fixture": "self-blobs",
+      "mode": "commits",
+      "base": "fx/self-blobs^",
+      "head": "fx/self-blobs",
+      "no_ignore_file": false,
+      "expect_findings": [
+        {"rule": "SCAN-SELF-BLOBS-SUPPRESSED", "severity": "MEDIUM"},
+        {"rule": "DIFF-IOC-SPAWN-DETACHED-NODE", "severity": "CRITICAL",
+         "path": "package.json"}
+      ],
+      "forbid_findings": [
+        {"path": "tests/fixtures/positive/jadesnow-shape/vite.config.js"},
+        {"path": ".malware-scan-tool/tests/fixtures/positive/jadesnow-shape/vite.config.js"}
+      ],
+      "forbid_self_suppressed": ["package.json"]
+    },
+    {
+      "name": "commits/one byte changed is still CRITICAL",
+      "fixture": "self-blobs",
+      "mode": "commits",
+      "base": "fx/self-blobs^",
+      "head": "fx/self-blobs-tampered",
+      "no_ignore_file": false,
+      "expect_findings": [
+        {"rule": "DIFF-IOC-JADESNOW-CHARCODE127", "severity": "CRITICAL",
+         "path": "tests/fixtures/positive/jadesnow-shape/vite.config.js"}
+      ],
+      "expect_self_suppressed": [
+        ".malware-scan-tool/tests/fixtures/positive/jadesnow-shape/vite.config.js"
+      ],
+      "forbid_self_suppressed": [
+        "tests/fixtures/positive/jadesnow-shape/vite.config.js"
+      ]
+    },
+    {
+      "name": "commits/--no-ignore-file reports the scanner's own blobs",
+      "fixture": "self-blobs",
+      "mode": "commits",
+      "base": "fx/self-blobs^",
+      "head": "fx/self-blobs",
+      "expect_findings": [
+        {"rule": "DIFF-IOC-JADESNOW-CHARCODE127", "severity": "CRITICAL",
+         "path": "tests/fixtures/positive/jadesnow-shape/vite.config.js"}
+      ],
+      "forbid_rules": ["SCAN-SELF-BLOBS-SUPPRESSED"]
     }
   ]
 }

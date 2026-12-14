@@ -1435,6 +1435,217 @@ def chunked(seq, n):
 
 
 # --------------------------------------------------------------------------
+# The scanner's own blobs (history / commits self-scan)
+# --------------------------------------------------------------------------
+
+# `history` and `commits` read git objects, not a working tree, so neither the
+# TOOL_ROOT exclusion nor a .malwarescanignore can stop them reporting the
+# scanner's own repository -- its IOC docs, rule tables and positive fixtures
+# -- as malware. That made the scanner impossible to safe-clone:
+# `clone --no-checkout` -> `history` -> 70 CRITICAL -> checkout refused.
+#
+# The suppression is keyed on what the scanned repository cannot forge: the
+# exact bytes (git blob id) of a file the RUNNING installation itself ships,
+# at the path it ships it under. Nothing is read from the scanned repository
+# to decide it -- no ignore file, no name, remote, author or HEAD.
+#
+#   * Trust comes from TOOL_ROOT's own git, from its HEAD -- never `--all`,
+#     which takes in remote-tracking refs (the `public` remote IS the mirror
+#     being scanned, so trust would be circular), local branches and stashes.
+#   * Only paths that still exist in TOOL_ROOT's HEAD tree count, with every
+#     version they have had in HEAD's ancestry. The ancestry as a whole is
+#     NOT benign: the private repository's history is the incident record and
+#     still holds the two real JADESNOW samples, committed as *.SAMPLE.txt
+#     fixtures and deleted before publication. Deleting a path is how the
+#     repository declares it not-ours, so a deleted path contributes nothing.
+#   * A blob whose sha256 is a known-bad digest (KNOWN_BAD_SHA256 or
+#     --extra-hashes) is never trusted, whatever its path or provenance.
+#   * The scanned path must equal the scanner's path or end in `/<path>` (a
+#     vendored copy). The same bytes anywhere else are reported as usual: the
+#     lifecycle fixture is inert where the scanner keeps it, but committed as
+#     someone's root package.json it is an `npm install` away from running.
+#   * No git at TOOL_ROOT (e.g. a tarball install): the files on disk are the
+#     installation, so their blob ids are computed directly.
+#
+# One byte of difference is a different blob, so a payload riding on a copy of
+# a fixture is still reported. Every suppression is summarised in a MEDIUM
+# SCAN-SELF-BLOBS-SUPPRESSED, and --no-ignore-file turns the mechanism off.
+
+_SELF_BLOBS = {}
+_SELF_SKIP_DIRS = {".git", "__pycache__", "node_modules"}
+_ZERO_OID = re.compile(r"^0+$")
+
+
+def git_blob_id(data):
+    """The id git gives `data` as a blob (SHA-1 object format)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _tool_git_root():
+    """TOOL_ROOT if it is itself the top of a git work tree, else None. A
+    tool copied without its .git into another repository must not borrow
+    that repository's objects as its own."""
+    try:
+        rc, out, _ = git(TOOL_ROOT, ["rev-parse", "--show-toplevel"],
+                         check=False, timeout=30)
+    except GitError:
+        return None
+    if rc != 0:
+        return None
+    top = out.decode("utf-8", "replace").strip()
+    if top and os.path.realpath(top) == os.path.realpath(TOOL_ROOT):
+        return TOOL_ROOT
+    return None
+
+
+def _self_blobs_from_git(top):
+    """{blob id: set(path)} for every version, in HEAD's ancestry, of every
+    path in HEAD's tree. None if git cannot answer."""
+    rc, out, _ = git(top, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+                     check=False, timeout=60)
+    if rc != 0 or not out:
+        return None
+    owned = {}
+    head_paths = set()
+    for rec in out.split(b"\0"):
+        meta, sep, path = rec.partition(b"\t")
+        parts = meta.split()
+        if not sep or len(parts) != 3 or parts[1] != b"blob":
+            continue
+        p = path.decode("utf-8", "replace")
+        head_paths.add(p)
+        owned.setdefault(parts[2].decode("ascii"), set()).add(p)
+    # Every blob each commit introduced, against every parent (-m), with the
+    # root -- or a shallow clone's boundary -- diffed against the empty tree.
+    rc, out, _ = git(top, ["log", "-m", "--root", "--raw", "--no-abbrev",
+                           "--no-renames", "-z", "--format=", "HEAD"],
+                     check=False, timeout=120)
+    if rc == 0:
+        toks = out.split(b"\0")
+        for i, tok in enumerate(toks[:-1]):
+            tok = tok.lstrip(b"\n")
+            if not tok.startswith(b":"):
+                continue
+            parts = tok.split()
+            if len(parts) < 5:
+                continue
+            new = parts[3].decode("ascii", "replace")
+            p = toks[i + 1].decode("utf-8", "replace")
+            if p in head_paths and not _ZERO_OID.match(new):
+                owned.setdefault(new, set()).add(p)
+    return owned
+
+
+def _blob_sha256s(top, blobs):
+    """{blob id: sha256 of its bytes}, read with one `cat-file --batch`."""
+    blobs = sorted(blobs)
+    rc, out, _ = git(top, ["cat-file", "--batch"], check=False, timeout=120,
+                     input_bytes=("\n".join(blobs) + "\n").encode("ascii"))
+    res = {}
+    pos = 0
+    for b in blobs:
+        nl = out.find(b"\n", pos)
+        if nl == -1:
+            break
+        head = out[pos:nl].split()
+        pos = nl + 1
+        if len(head) != 3 or head[1] != b"blob":
+            continue
+        size = int(head[2])
+        res[b] = hashlib.sha256(out[pos:pos + size]).hexdigest()
+        pos += size + 1
+    return res
+
+
+def _self_blobs_from_disk(root):
+    owned, digests = {}, {}
+    for dirpath, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in _SELF_SKIP_DIRS)
+        for n in names:
+            fp = os.path.join(dirpath, n)
+            try:
+                if os.path.islink(fp) or not os.path.isfile(fp) \
+                        or os.path.getsize(fp) > 8 * 1024 * 1024:
+                    continue
+                with open(fp, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                continue
+            b = git_blob_id(data)
+            owned.setdefault(b, set()).add(
+                os.path.relpath(fp, root).replace(os.sep, "/"))
+            digests[b] = hashlib.sha256(data).hexdigest()
+    return owned, digests
+
+
+def self_blob_index():
+    """(index, source) with index = {blob id: (frozenset(paths), sha256)}.
+    Built once per process, and only when something needs it."""
+    key = os.path.realpath(TOOL_ROOT)
+    if key in _SELF_BLOBS:
+        return _SELF_BLOBS[key]
+    owned = digests = None
+    source = None
+    top = _tool_git_root()
+    if top:
+        try:
+            owned = _self_blobs_from_git(top)
+            if owned:
+                digests = _blob_sha256s(top, owned)
+                source = "git HEAD of %s" % TOOL_ROOT
+        except GitError:
+            owned = None
+    if not owned:
+        owned, digests = _self_blobs_from_disk(TOOL_ROOT)
+        source = "files on disk under %s" % TOOL_ROOT
+    index = {}
+    for b, paths in owned.items():
+        # No digest means the bytes could not be read back: do not trust.
+        if b in digests:
+            index[b] = (frozenset(paths), digests[b])
+    _SELF_BLOBS[key] = (index, source)
+    return _SELF_BLOBS[key]
+
+
+def self_blob_owner(path, blob, opts):
+    """The scanner path whose exact bytes `blob` is, found at `path` in the
+    scanned repository -- or None, meaning scan it as usual."""
+    if not blob or not opts.use_ignore_file:
+        return None
+    index, _src = self_blob_index()
+    ent = index.get(blob)
+    if not ent:
+        return None
+    paths, digest = ent
+    if digest in KNOWN_BAD_SHA256 or digest in (
+            getattr(opts, "extra_hashes", None) or {}):
+        return None
+    p = path.replace("\\", "/")
+    for tp in sorted(paths):
+        if p == tp or p.endswith("/" + tp):
+            return tp
+    return None
+
+
+def self_blob_notice(repo, entries, unit):
+    """The MEDIUM that makes a self-blob suppression visible. `entries` is
+    {(path, blob, scanner_path): count}."""
+    paths = sorted({p for p, _b, _t in entries})
+    total = sum(entries.values())
+    return Finding(
+        "MEDIUM", "SCAN-SELF-BLOBS-SUPPRESSED", repo, 0,
+        redact(", ".join(paths)),
+        "%d %s on %d path(s) suppressed: each blob is byte-identical to a "
+        "file the installed scanner ships at that path (%s); "
+        "--no-ignore-file shows them"
+        % (total, unit, len(paths), self_blob_index()[1]),
+        extra={"suppressed": [
+            {"path": p, "blob": b, "scanner_path": t, "count": n}
+            for (p, b, t), n in sorted(entries.items())],
+            "tool_root": TOOL_ROOT})
+
+
+# --------------------------------------------------------------------------
 # history mode
 # --------------------------------------------------------------------------
 
@@ -1581,6 +1792,31 @@ def cmd_history(args, opts):
     run_pass(list(HISTORY_FAST_PATHSPECS) + excl, "fast")
     if not args.fast_only:
         run_pass(excl or None, "full")
+
+    # Drop hits whose blob is byte-identical to the scanner's own file at
+    # that path (see self_blob_owner), per commit: the same path in another
+    # commit, with other bytes, is still reported.
+    if hits and opts.use_ignore_file:
+        keys = sorted(hits)
+        inp = "".join("%s:%s\n" % k for k in keys).encode("utf-8", "replace")
+        rc, out, _ = git(repo, ["cat-file",
+                                "--batch-check=%(objectname) %(objecttype)"],
+                         check=False, input_bytes=inp,
+                         timeout=opts.grep_timeout)
+        lines = out.decode("utf-8", "replace").splitlines()
+        self_supp = collections.Counter()
+        if rc == 0 and len(lines) == len(keys):  # else fail closed
+            for key, ln in zip(keys, lines):
+                parts = ln.split()
+                if len(parts) != 2 or parts[1] != "blob":
+                    continue
+                owner = self_blob_owner(key[1], parts[0], opts)
+                if owner:
+                    del hits[key]
+                    self_supp[(key[1], parts[0], owner)] += 1
+        if self_supp:
+            findings.append(self_blob_notice(repo, self_supp,
+                                             "history hit(s)"))
 
     # Attribute rules per hit with one targeted grep per distinct path.
     cache = {}
@@ -1944,8 +2180,11 @@ def cmd_commits(args, opts):
             # empty tree so the whole reachable content is content-scanned.
             diff_rev = "%s..%s" % (EMPTY_TREE, commits[0]["sha"])
         if diff_rev:
+            # --full-index: the post-image blob id of each file, so a file
+            # byte-identical to the scanner's own can be recognised.
             rc, dout, _ = git(repo, ["diff", "--no-color", "--unified=0",
-                                     "--diff-filter=AM", diff_rev],
+                                     "--full-index", "--diff-filter=AM",
+                                     diff_rev],
                               check=False, timeout=opts.grep_timeout)
             if rc == 0 and dout:
                 if len(dout) > opts.max_diff_bytes:
@@ -1955,30 +2194,55 @@ def cmd_commits(args, opts):
                         "diff larger than --max-diff-bytes; content scan of "
                         "the range is partial"))
                 cur_path = "?"
+                cur_blob = None
+                owners = {}
+                self_supp = collections.Counter()
                 for raw in dout.split(b"\n"):
+                    # Header lines; an added line always starts with "+", so
+                    # file content can never forge `diff --git` or `index`.
+                    if raw.startswith(b"diff --git "):
+                        cur_path, cur_blob = "?", None
+                        continue
+                    if raw.startswith(b"index "):
+                        m = re.match(rb"^index [0-9a-f]+\.\.([0-9a-f]+)", raw)
+                        cur_blob = m.group(1).decode("ascii") if m else None
+                        continue
                     if raw.startswith(b"+++ b/"):
                         cur_path = raw[6:].decode("utf-8", "replace")
                         continue
                     if not raw.startswith(b"+") or raw.startswith(b"+++"):
                         continue
                     body = raw[1:]
+                    hit = None
                     for rule, rx, desc in CRITICAL_RULES:
                         if rx.search(body):
-                            findings.append(Finding(
+                            hit = Finding(
                                 "CRITICAL", "DIFF-" + rule, cur_path, 0,
                                 redact(body),
                                 "%s introduced by this range" % desc,
-                                extra={"range": diff_rev}))
+                                extra={"range": diff_rev})
                             break
                     else:
                         if RE_WS_PAD.search(body) and is_config_like(cur_path):
                             m = RE_WS_PAD.search(body)
-                            findings.append(Finding(
+                            hit = Finding(
                                 "HIGH", "DIFF-OBF-WHITESPACE-PAD", cur_path, 0,
                                 redact(body[m.end():m.end() + 120]),
                                 "added line hides code behind %d spaces"
                                 % len(m.group(0)),
-                                extra={"range": diff_rev}))
+                                extra={"range": diff_rev})
+                    if hit is None:
+                        continue
+                    k = (cur_path, cur_blob)
+                    if k not in owners:
+                        owners[k] = self_blob_owner(cur_path, cur_blob, opts)
+                    if owners[k]:
+                        self_supp[(cur_path, cur_blob, owners[k])] += 1
+                        continue
+                    findings.append(hit)
+                if self_supp:
+                    findings.append(self_blob_notice(repo, self_supp,
+                                                     "diff finding(s)"))
 
     meta = {"mode": "commits", "repo": repo, "range": rev,
             "commits_examined": len(commits),
@@ -2211,9 +2475,63 @@ def _build_commit_fixture(tmp, fixtures_root):
     return tmp
 
 
+def _build_self_blob_fixture(tmp, _fixtures_root):
+    """A throwaway repo holding the scanner's own files, byte for byte, read
+    from the RUNNING install (TOOL_ROOT), whose blobs are the ones history
+    and commits may trust: at the scanner's own path, inside a vendored copy,
+    and -- the lifecycle fixture -- at a path the scanner does not own (the
+    root package.json, where npm would run it). Then one byte of the first
+    changes. Its own repo, not _build_commit_fixture's: every flagged path
+    costs each history case a grep per rule."""
+    def g(*argv, **kw):
+        subprocess.run(["git", "-C", tmp, "-c", "core.hooksPath=/dev/null",
+                        "-c", "user.name=Jane Doe",
+                        "-c", "user.email=jane@example.com",
+                        "-c", "commit.gpgsign=false"] + list(argv),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True, **kw)
+
+    def own(rel):
+        with open(os.path.join(TOOL_ROOT, rel), "rb") as fh:
+            return fh.read()
+
+    def commit(msg, date, files, tag):
+        for rel, body in files.items():
+            fp = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "wb") as fh:
+                fh.write(body)
+        env = dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+        g("add", "-A")
+        g("commit", "-q", "--no-verify", "-m", msg, env=env)
+        g("tag", "-f", tag)
+
+    g("init", "-q", "-b", "main", ".")
+    shape_rel = "tests/fixtures/positive/jadesnow-shape/vite.config.js"
+    known_rel = "tests/fixtures/positive/knownhash/vite.config.js"
+    shape = own(shape_rel)
+    commit("chore: init", "2026-09-04T10:00:00+00:00",
+           {"README.md": b"# fixture\n"}, "fx/self-base")
+    commit("chore: vendor the scanner", "2026-09-05T10:00:00+00:00",
+           {shape_rel: shape,
+            ".malware-scan-tool/" + shape_rel: shape,
+            known_rel: own(known_rel),
+            "package.json": own(
+                "tests/fixtures/positive/lifecycle/package.json")},
+           "fx/self-blobs")
+    tampered = shape.replace(b"Inert by construction.",
+                             b"Inert by construction!", 1)
+    assert len(tampered) == len(shape) and tampered != shape
+    commit("chore: tweak a comment", "2026-09-06T10:00:00+00:00",
+           {shape_rel: tampered}, "fx/self-blobs-tampered")
+    return tmp
+
+
 def _finding_matches(spec, f):
-    return all(getattr(f, k) == spec[k]
-               for k in ("rule", "path", "severity") if k in spec)
+    """rule / path / severity compare to the finding's own fields; any other
+    key (e.g. carrier_commits) to its JSON extras."""
+    return all((getattr(f, k) if k in ("rule", "path", "severity")
+                else f.extra.get(k)) == v for k, v in spec.items())
 
 
 def _finding_assertions(case, findings):
@@ -2232,6 +2550,17 @@ def _finding_assertions(case, findings):
         if bad:
             detail.append("unexpected %s %s @%s" % (bad[0].severity,
                                                     bad[0].rule, bad[0].path))
+    # `expect_self_suppressed` / `forbid_self_suppressed`: paths that must /
+    # must not be listed by SCAN-SELF-BLOBS-SUPPRESSED.
+    supp = set(e["path"] for f in findings
+               if f.rule == "SCAN-SELF-BLOBS-SUPPRESSED"
+               for e in f.extra.get("suppressed", []))
+    for p in case.get("expect_self_suppressed", []):
+        if p not in supp:
+            detail.append("not suppressed as the scanner's own blob: %s" % p)
+    for p in case.get("forbid_self_suppressed", []):
+        if p in supp:
+            detail.append("suppressed as the scanner's own blob: %s" % p)
     return detail
 
 
@@ -2399,6 +2728,64 @@ def cmd_selftest(args, opts):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    # ---- what the scanner's own history may vouch for ---------------------
+    # The private repository's history holds two real samples, committed as
+    # fixtures and later deleted. A path deleted from HEAD must contribute
+    # nothing to the trusted blobs; earlier versions of a path HEAD still
+    # has must. Built in a throwaway repo standing in for TOOL_ROOT.
+    sb = spec.get("self_blob_history_case")
+    if sb:
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="malware-scan-selftest-own-")
+        try:
+            def g(*argv):
+                return subprocess.run(
+                    ["git", "-C", tmp, "-c", "core.hooksPath=/dev/null",
+                     "-c", "user.name=Jane Doe",
+                     "-c", "user.email=jane@example.com",
+                     "-c", "commit.gpgsign=false"] + list(argv),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    check=True).stdout
+
+            def put(rel, body):
+                fp = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, "wb") as fh:
+                    fh.write(body)
+                return git_blob_id(body)
+
+            g("init", "-q", "-b", "main", ".")
+            sample = put("tests/fixtures/positive/vite.config.js.SAMPLE.txt",
+                         b"var _$_x=String.fromCharCode(127);\n")
+            doc_v1 = put("docs/IOC.md", b"# IOC v1 api.trongrid.io\n")
+            g("add", "-A")
+            g("commit", "-qm", "add a sample")
+            g("rm", "-q", "tests/fixtures/positive/vite.config.js.SAMPLE.txt")
+            doc_v2 = put("docs/IOC.md", b"# IOC v2 api.trongrid.io\n")
+            g("add", "-A")
+            g("commit", "-qm", "remove the sample")
+            owned = _self_blobs_from_git(tmp) or {}
+            detail = []
+            if sample in owned:
+                detail.append("a blob at a path deleted from HEAD is trusted")
+            if owned.get(doc_v1) != {"docs/IOC.md"}:
+                detail.append("an earlier version of a HEAD path is missing")
+            if owned.get(doc_v2) != {"docs/IOC.md"}:
+                detail.append("HEAD's own version is missing")
+        except (OSError, subprocess.CalledProcessError, GitError) as exc:
+            detail = ["could not build the repo: %s" % exc]
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if detail:
+            failed += 1
+            print("  FAIL  %-46s %s" % (sb["name"], "; ".join(detail)))
+            failures.append("%s: %s" % (sb["name"], "; ".join(detail)))
+        else:
+            passed += 1
+            print("  PASS  %-46s (%s)" % (sb["name"],
+                                          "deleted path not trusted"))
+
     # ---- the tool-checkout case ------------------------------------------
     # The reusable workflow checks the scanner out INSIDE the repository under
     # test and runs it from there, which once made it report itself as
@@ -2462,12 +2849,18 @@ def cmd_selftest(args, opts):
     if git_cases:
         import shutil
         import tempfile
-        tmp = tempfile.mkdtemp(prefix="malware-scan-selftest-")
+        builders = {"commits": _build_commit_fixture,
+                    "self-blobs": _build_self_blob_fixture}
+        repos = {}
         try:
-            _build_commit_fixture(tmp, root)
             for case in git_cases:
+                which = case.get("fixture", "commits")
+                if which not in repos:
+                    repos[which] = tempfile.mkdtemp(
+                        prefix="malware-scan-selftest-")
+                    builders[which](repos[which], root)
                 a = _A()
-                a.repo = tmp
+                a.repo = repos[which]
                 a.report = None
                 a.json = False
                 a.github = False
@@ -2489,7 +2882,10 @@ def cmd_selftest(args, opts):
                     grep_batch=opts.grep_batch,
                     grep_timeout=opts.grep_timeout,
                     max_diff_bytes=opts.max_diff_bytes,
-                    no_ignore_file=True, skip_git_dir=True,
+                    no_ignore_file=case.get("no_ignore_file", True),
+                    skip_git_dir=True,
+                    extra_hashes=(os.path.join(root, case["extra_hashes"])
+                                  if case.get("extra_hashes") else None),
                     actors=(os.path.join(root, case["actors"])
                             if case.get("actors") else None)))
                 fn = cmd_history if case["mode"] == "history" else cmd_commits
@@ -2542,7 +2938,8 @@ def cmd_selftest(args, opts):
                                                 "; ".join(detail)))
                     failures.append(case["name"])
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            for tmp in repos.values():
+                shutil.rmtree(tmp, ignore_errors=True)
 
     print("")
     print("selftest: %d passed, %d failed" % (passed, failed))
@@ -2606,7 +3003,10 @@ def add_common(p):
     p.add_argument("--min-hex-escapes", type=int, default=6)
     p.add_argument("--max-hits-per-rule", type=int, default=5)
     p.add_argument("--no-ignore-file", action="store_true",
-                   help="ignore .malwarescanignore entirely")
+                   help="disable every suppression: ignore "
+                        ".malwarescanignore entirely, and (history, commits) "
+                        "also report blobs byte-identical to the scanner's "
+                        "own files")
     p.add_argument("--extra-hashes", metavar="FILE",
                    help="file of additional known-bad sha256 digests, one "
                         "per line, optionally followed by a description")
