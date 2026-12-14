@@ -27,6 +27,11 @@ jobs:
       - name: Run the fixture suite
         run: python3 scanner/scan.py selftest
 
+      # With every repo-supplied suppression OFF. This repository contains
+      # the indicators it hunts for and passes only because each such file is
+      # byte-identical to the file the running scanner ships at that path
+      # (SCAN-SELF-BLOBS-SUPPRESSED lists every one). It has no
+      # .malwarescanignore any more, and must not need one.
       - name: Scan this repo with itself
         run: |
-          python3 scanner/scan.py tree . --fail-on HIGH --github
+          python3 scanner/scan.py tree . --fail-on HIGH --github --no-repo-suppression

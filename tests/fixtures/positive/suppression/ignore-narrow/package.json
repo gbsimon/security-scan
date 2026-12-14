@@ -1,0 +1,5 @@
+{
+  "name": "fixture-ignore-narrow",
+  "private": true,
+  "scripts": { "build": "vite build" }
+}
