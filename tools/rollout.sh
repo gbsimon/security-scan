@@ -433,14 +433,12 @@ worth surfacing. When someone legitimate turns up in that list, add them to
 the rollout's \`--trusted-authors\` and re-run it, rather than silencing the
 rule in one repo.
 
-### Prerequisites (already done at org level)
+### Prerequisites: none
 
-- \`security-scan\` -> Settings -> Actions -> General -> Access -> *accessible
-  from repositories in the organization*, without which callers fail with
-  "workflow was not found".
-- Org secret \`SCANNER_TOKEN\` (fine-grained PAT, read-only Contents on
-  \`security-scan\`), passed through by \`secrets: inherit\`. The built-in
-  \`GITHUB_TOKEN\` cannot read a different private repo.
+\`gbsimon/security-scan\` is public, so the scanner is checked out with the
+built-in \`GITHUB_TOKEN\`. This caller passes **no secrets** to the reusable
+workflow (no \`secrets: inherit\`), so nothing in this repo or its org is
+exposed to the scanner's code.
 
 ### If it ever fires
 
