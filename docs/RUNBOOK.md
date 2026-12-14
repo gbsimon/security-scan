@@ -277,6 +277,19 @@ suppression is never silent — and `--no-ignore-file` disables it entirely.
 repo ships an ignore file, because a malware scanner necessarily contains the
 indicators it hunts for.
 
+`history` and `commits` never read an ignore file: they see objects, and the
+repository under scan controls both its objects and any config in them. They
+have one suppression of their own, so this repo (or a vendored copy of it) can
+be safe-cloned: a blob that is **byte-identical** to a file the *running*
+scanner ships, at that file's path (or under `<dir>/` + that path), is
+summarised in a MEDIUM `SCAN-SELF-BLOBS-SUPPRESSED` instead of reported.
+"Ships" means a version, in the scanner's own `HEAD` ancestry, of a path its
+`HEAD` tree still has (or, with no `.git`, the files on disk) -- never a path
+since deleted, which is where this repo's private history keeps the two real
+samples, and never a blob whose sha256 is a known-bad digest
+(`KNOWN_BAD_SHA256`, `--extra-hashes`). One changed byte is a different blob
+and is reported as usual. `--no-ignore-file` turns this off too.
+
 If a rule misfires on real code, prefer narrowing the rule in `scan.py` and
 adding the code as a negative fixture in `tests/fixtures/negative/` over
 ignoring a path. `python3 scanner/scan.py selftest` must stay green.
